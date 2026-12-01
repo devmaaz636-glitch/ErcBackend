@@ -4,6 +4,7 @@ const { createPasswordReset, ResetError } = require('./passwordReset');
 const { createNotifications } = require('./notifications');
 const { createClinicStore } = require('./clinicData');
 const { createPatientPortalStore } = require('./patientPortalStore');
+const { createManagerService } = require('./managerService');
 const { DEMO_MANAGERS } = require('./demoManagers');
 
 class ApiError extends Error {
@@ -34,7 +35,7 @@ function createApp({ redis, mailer, users, config }) {
   const smallJson = express.json({ limit: '32kb' });
   const uploadJson = express.json({ limit: '8mb' });
   app.use((req, res, next) =>
-    req.method === 'POST' && req.path === '/api/patient/documents'
+    req.method === 'POST' && (req.path === '/api/patient/documents' || req.path === '/api/images')
       ? uploadJson(req, res, next)
       : smallJson(req, res, next)
   );
@@ -288,6 +289,39 @@ function createApp({ redis, mailer, users, config }) {
     ready.then(() => next(), next);
   });
 
+  // ── Doctor and treatment photos ──
+  // Uploaded by staff, readable by anyone holding the random id (catalog pictures).
+  const imageKey = (id) => `image:${id}`;
+  const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
+
+  /** Trust the file's own bytes rather than the declared type. */
+  function imageType(buffer) {
+    if (buffer.length > 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
+    if (buffer.slice(0, 8).toString('hex') === '89504e470d0a1a0a') return 'image/png';
+    if (buffer.slice(0, 4).toString() === 'RIFF' && buffer.slice(8, 12).toString() === 'WEBP') return 'image/webp';
+    return null;
+  }
+
+  app.post('/api/images', requireUser, requireRole('clinic_manager', 'admin'), async (req, res) => {
+    const data = String(req.body?.data || '').replace(/^data:[^,]*,/, '');
+    const buffer = Buffer.from(data, 'base64');
+    if (!imageType(buffer)) throw new ApiError(400, 'INVALID_IMAGE', 'Upload a JPG, PNG or WebP picture.');
+    if (buffer.length > MAX_IMAGE_BYTES) throw new ApiError(400, 'IMAGE_TOO_LARGE', 'Pictures can be up to 3 MB.');
+    const id = require('node:crypto').randomUUID();
+    await redis.set(imageKey(id), buffer.toString('base64'));
+    res.status(201).json({ ok: true, url: `/api/images/${id}` });
+  });
+
+  app.get('/api/images/:id', async (req, res) => {
+    const data = /^[0-9a-f-]{36}$/.test(req.params.id) ? await redis.get(imageKey(req.params.id)) : null;
+    if (!data) throw new ApiError(404, 'NOT_FOUND', 'Picture not found.');
+    const buffer = Buffer.from(data, 'base64');
+    res.set('Content-Type', imageType(buffer) || 'application/octet-stream');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('Cache-Control', 'public, max-age=31536000, immutable');
+    res.send(buffer);
+  });
+
   // ── Doctor portal ──────────────────────────────────────────────────────────
   /** The signed-in doctor's own record; every doctor route is scoped to it. */
   function requireDoctor(req, _res, next) {
@@ -308,6 +342,16 @@ function createApp({ redis, mailer, users, config }) {
     await notifications
       .publishEvent({ uid, type: 'bookingUpdates', title, body, meta, force: true })
       .catch(() => {});
+  }
+
+  async function notifyManagers(doctorId, title, body, meta = {}) {
+    const doctor = patientPortal.doctorRecord(doctorId);
+    if (!doctor) return;
+    await Promise.all(
+      patientPortal
+        .managerUidsFor(doctor.branchId)
+        .map((uid) => notifyUser(uid, title, body, { ...meta, open: 'ManagerAppointment' }))
+    );
   }
 
   async function notifyDoctor(doctorId, title, body, meta = {}) {
@@ -431,7 +475,8 @@ function createApp({ redis, mailer, users, config }) {
   });
 
   app.get('/api/patient/catalog', requireUser, requireRole('patient'), (_req, res) => {
-    res.json({ ok: true, ...patientPortal.catalog() });
+    const branchId = String(_req.query?.branchId || '').trim();
+    res.json({ ok: true, ...patientPortal.catalog({ branchId }) });
   });
 
   app.get('/api/patient/profile', requireUser, requireRole('patient'), async (req, res) => {
@@ -483,6 +528,9 @@ function createApp({ redis, mailer, users, config }) {
     try {
       const item = patientPortal.createAppointment(req.user.uid, req.user, req.body || {});
       await patientPortal.flush();
+      await notifyManagers(item.doctorId, 'New appointment request', `${item.patientName}: ${item.treatment} with ${item.doctorName} on ${item.dateLabel}.`, {
+        appointmentId: item.id,
+      });
       await notifyDoctor(
         item.doctorId,
         'New appointment request',
@@ -511,6 +559,12 @@ function createApp({ redis, mailer, users, config }) {
       const item = patientPortal.updateAppointment(req.user.uid, req.params.id, req.body || {});
       if (!item) throw new ApiError(404, 'NOT_FOUND', 'Appointment not found.');
       await patientPortal.flush();
+      await notifyManagers(
+        item.doctorId,
+        item.status === 'canceled' ? 'Appointment cancelled by patient' : 'Patient asked to reschedule',
+        `${item.patientName}: ${item.treatment} on ${item.dateLabel}.`,
+        { appointmentId: item.id }
+      );
       await notifyDoctor(
         item.doctorId,
         item.status === 'canceled' ? 'Appointment cancelled by patient' : 'Patient asked to reschedule',
@@ -678,119 +732,149 @@ function createApp({ redis, mailer, users, config }) {
 
   // Clinic-manager domain. All data is scoped from the verified token claim;
   // the client cannot choose another clinic by passing a query parameter.
-  app.get('/api/manager/dashboard', requireUser, requireManager, (req, res) => {
-    const data = clinic.getManagerDashboard(req.user.branchId);
+  const manager = createManagerService({ store: patientPortal, clinic, contactFor: (...args) => patientContact(...args) });
+
+  /** Remember which accounts manage which clinic, so they can be notified. */
+  function trackManager(req, _res, next) {
+    patientPortal.rememberManager(req.user.uid, patientPortal.branchKey(req.user.branchId));
+    next();
+  }
+  const managerOnly = [requireUser, requireManager, trackManager];
+
+  const found = (item, message) => {
+    if (!item) throw new ApiError(404, 'NOT_FOUND', message);
+    return item;
+  };
+
+  const MANAGER_ERRORS = new Set([
+    'INVALID_STATUS', 'SLOT_UNAVAILABLE', 'INVALID_ACTION', 'DOCTOR_CONFIRMS',
+    'INVALID_TREATMENT', 'EMAIL_IN_USE', 'DOCTOR_HAS_APPOINTMENTS',
+  ]);
+  const guard = (task) => {
+    try {
+      return task();
+    } catch (error) {
+      if (MANAGER_ERRORS.has(error?.code)) throw new ApiError(400, error.code, error.message);
+      throw error;
+    }
+  };
+
+  app.get('/api/manager/dashboard', ...managerOnly, (req, res) => {
+    const data = manager.dashboard(req.user.branchId);
     if (!data) throw new ApiError(403, 'CLINIC_NOT_FOUND', 'The assigned clinic could not be found.');
     res.json({ ok: true, ...data });
   });
 
-  app.get('/api/manager/appointments', requireUser, requireManager, (req, res) => {
-    res.json({ ok: true, ...clinic.listManagerAppointments(req.user.branchId) });
+  app.get('/api/manager/appointments', ...managerOnly, (req, res) => {
+    const items = manager.appointments(req.user.branchId);
+    res.json({ ok: true, stats: manager.stats(items), items });
   });
 
-  app.get('/api/manager/appointments/:id', requireUser, requireManager, (req, res) => {
-    const item = clinic.getManagerAppointment(req.params.id, req.user.branchId);
-    if (!item) throw new ApiError(404, 'NOT_FOUND', 'Appointment not found.');
-    res.json({ ok: true, item });
+  app.get('/api/manager/appointments/:id', ...managerOnly, (req, res) => {
+    const item = manager.appointments(req.user.branchId).find((a) => a.id === req.params.id);
+    res.json({ ok: true, item: found(item, 'Appointment not found.') });
   });
 
-  app.get('/api/manager/appointment-requests', requireUser, requireManager, (req, res) => {
-    res.json({ ok: true, ...clinic.listManagerAppointmentRequests(req.user.branchId) });
-  });
-
-  app.get('/api/manager/appointment-requests/:id', requireUser, requireManager, (req, res) => {
-    const item = clinic.getManagerAppointmentRequest(req.params.id, req.user.branchId);
-    if (!item) throw new ApiError(404, 'NOT_FOUND', 'Appointment request not found.');
-    res.json({ ok: true, item });
-  });
-
-  app.patch('/api/manager/appointment-requests/:id', requireUser, requireManager, (req, res) => {
-    const action = String(req.body?.action || '').trim().toLowerCase();
-    const allowedActions = new Set(['approve', 'reject', 'reschedule']);
-    if (!allowedActions.has(action)) {
-      throw new ApiError(400, 'INVALID_ACTION', 'action must be approve, reject, or reschedule.');
+  app.get('/api/manager/availability', ...managerOnly, (req, res) => {
+    const doctor = patientPortal.doctorRecord(String(req.query?.doctorId || ''));
+    if (!doctor || doctor.branchId !== patientPortal.branchKey(req.user.branchId)) {
+      throw new ApiError(404, 'NOT_FOUND', 'Doctor not found.');
     }
+    res.json({ ok: true, ...patientPortal.availability(doctor.id, String(req.query?.date || '')) });
+  });
 
-    const update = {
-      status: action === 'approve' ? 'approved' : action === 'reject' ? 'rejected' : 'rescheduled',
-      reviewedBy: req.user.uid,
-      reviewedAt: new Date().toISOString(),
-    };
+  app.get('/api/manager/appointment-requests', ...managerOnly, (req, res) => {
+    res.json({ ok: true, ...manager.listRequests(req.user.branchId) });
+  });
 
-    if (action === 'reschedule') {
-      const requestedDate = String(req.body?.requestedDate || '').trim();
-      const requestedTime = String(req.body?.requestedTime || '').trim();
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(requestedDate) || !requestedTime) {
-        throw new ApiError(400, 'INVALID_RESCHEDULE', 'requestedDate and requestedTime are required.');
-      }
-      update.requestedDate = requestedDate;
-      update.requestedTime = requestedTime;
-    }
+  app.get('/api/manager/appointment-requests/:id', ...managerOnly, async (req, res) => {
+    const item = await manager.getRequest(req.user.branchId, req.params.id);
+    res.json({ ok: true, item: found(item, 'Appointment request not found.') });
+  });
 
-    const item = clinic.updateManagerAppointmentRequest(req.params.id, req.user.branchId, update);
-    if (!item) throw new ApiError(404, 'NOT_FOUND', 'Appointment request not found.');
+  app.patch('/api/manager/appointment-requests/:id', ...managerOnly, async (req, res) => {
+    const body = req.body || {};
+    const action = String(body.action || '').trim().toLowerCase();
+    const updated = guard(() =>
+      patientPortal.managerUpdateAppointment(req.user.branchId, req.params.id, {
+        action,
+        reason: body.reason,
+        date: body.requestedDate,
+        time: body.requestedTime,
+      })
+    );
+    found(updated, 'Appointment request not found.');
+    await patientPortal.flush();
+    const when = `${updated.dateLabel} at ${updated.time}`;
+    const [title, text] = {
+      approve: ['Appointment confirmed', `${updated.treatment} on ${when} was confirmed by the clinic.`],
+      reject: ['Appointment cancelled', `${updated.treatment} on ${when} was cancelled by the clinic: ${updated.cancelReason}`],
+      reschedule: ['Appointment time changed', `The clinic moved ${updated.treatment} to ${when}.`],
+    }[action];
+    await notifyUser(updated.patientUid, title, text, { appointmentId: updated.id, open: 'PatientAppointmentDetail' });
+    await notifyDoctor(updated.doctorId, title, `${updated.patientName}: ${updated.treatment} on ${when}.`, {
+      appointmentId: updated.id,
+      open: 'DoctorAppointment',
+    });
+    res.json({ ok: true, item: await manager.getRequest(req.user.branchId, req.params.id) });
+  });
+
+  app.get('/api/manager/treatments', ...managerOnly, (req, res) => {
+    res.json({ ok: true, ...manager.listTreatments(req.user.branchId) });
+  });
+
+  const oneTreatment = (branchId, id) => {
+    const item = patientPortal.branchTreatments(branchId).find((t) => t.id === id);
+    return item ? manager.treatmentView(branchId, item) : null;
+  };
+
+  app.get('/api/manager/treatments/:id', ...managerOnly, (req, res) => {
+    res.json({ ok: true, item: found(oneTreatment(req.user.branchId, req.params.id), 'Treatment not found.') });
+  });
+
+  app.post('/api/manager/treatments', ...managerOnly, async (req, res) => {
+    const branchId = req.user.branchId;
+    const id = guard(() => patientPortal.saveTreatment(branchId, manager.treatmentInput(branchId, req.body || {})));
+    await patientPortal.flush();
+    res.status(201).json({ ok: true, item: oneTreatment(branchId, id) });
+  });
+
+  app.patch('/api/manager/treatments/:id', ...managerOnly, async (req, res) => {
+    const branchId = req.user.branchId;
+    const current = found(
+      patientPortal.branchTreatments(branchId).find((t) => t.id === req.params.id),
+      'Treatment not found.'
+    );
+    guard(() =>
+      patientPortal.saveTreatment(branchId, manager.treatmentInput(branchId, req.body || {}, current), current.id)
+    );
+    await patientPortal.flush();
+    res.json({ ok: true, item: oneTreatment(branchId, current.id) });
+  });
+
+  app.delete('/api/manager/treatments/:id', ...managerOnly, async (req, res) => {
+    const item = found(oneTreatment(req.user.branchId, req.params.id), 'Treatment not found.');
+    patientPortal.removeTreatment(req.user.branchId, req.params.id);
+    await patientPortal.flush();
     res.json({ ok: true, item });
   });
 
-  app.get('/api/manager/treatments', requireUser, requireManager, (req, res) => {
-    res.json({ ok: true, ...clinic.listManagerTreatments(req.user.branchId) });
+  app.get('/api/manager/doctors', ...managerOnly, (req, res) => {
+    res.json({ ok: true, departments: manager.DEPARTMENTS, items: manager.listDoctors(req.user.branchId) });
   });
 
-  app.get('/api/manager/treatments/:id', requireUser, requireManager, (req, res) => {
-    const item = clinic.getManagerTreatment(req.params.id, req.user.branchId);
-    if (!item) throw new ApiError(404, 'NOT_FOUND', 'Treatment not found.');
-    res.json({ ok: true, item });
+  app.get('/api/manager/patients', ...managerOnly, async (req, res) => {
+    res.json({ ok: true, ...(await manager.listPatients(req.user.branchId)) });
   });
 
-  app.post('/api/manager/treatments', requireUser, requireManager, (req, res) => {
-    try {
-      const item = clinic.createManagerTreatment(req.user.branchId, req.body || {});
-      if (!item) throw new ApiError(404, 'NOT_FOUND', 'Branch not found.');
-      res.status(201).json({ ok: true, item });
-    } catch (err) {
-      if (err?.code === 'INVALID_TREATMENT') {
-        throw new ApiError(400, 'INVALID_TREATMENT', err.message);
-      }
-      throw err;
-    }
-  });
-
-  app.patch('/api/manager/treatments/:id', requireUser, requireManager, (req, res) => {
-    try {
-      const item = clinic.updateManagerTreatment(req.user.branchId, req.params.id, req.body || {});
-      if (!item) throw new ApiError(404, 'NOT_FOUND', 'Treatment not found.');
-      res.json({ ok: true, item });
-    } catch (err) {
-      if (err?.code === 'INVALID_TREATMENT') {
-        throw new ApiError(400, 'INVALID_TREATMENT', err.message);
-      }
-      throw err;
-    }
-  });
-
-  app.delete('/api/manager/treatments/:id', requireUser, requireManager, (req, res) => {
-    const item = clinic.deleteManagerTreatment(req.user.branchId, req.params.id);
-    if (!item) throw new ApiError(404, 'NOT_FOUND', 'Treatment not found.');
-    res.json({ ok: true, item });
-  });
-
-  app.get('/api/manager/doctors', requireUser, requireManager, (req, res) => {
-    res.json({ ok: true, ...clinic.listManagerDoctors(req.user.branchId) });
-  });
-
-  app.get('/api/manager/patients', requireUser, requireManager, (req, res) => {
-    res.json({ ok: true, ...clinic.listManagerPatients(req.user.branchId) });
-  });
-
-  app.get('/api/manager/patients/:id', requireUser, requireManager, (req, res) => {
-    const region = req.query?.region ? String(req.query.region) : null;
-    const item = clinic.getManagerPatient(req.user.branchId, req.params.id, region);
-    if (!item) throw new ApiError(404, 'NOT_FOUND', 'Patient not found.');
-    res.json({ ok: true, item });
+  app.get('/api/manager/patients/:id', ...managerOnly, async (req, res) => {
+    const item = await manager.getPatient(req.user.branchId, req.params.id);
+    res.json({ ok: true, item: found(item, 'Patient not found.') });
   });
 
   app.get('/api/manager/alerts', requireUser, requireManager, (req, res) => {
-    res.json({ ok: true, ...clinic.listManagerAlerts(req.user.branchId) });
+    const data = clinic.listManagerAlerts(patientPortal.branchKey(req.user.branchId));
+    res.json({ ok: true, ...data });
   });
 
   app.get('/api/manager/alerts/:id', requireUser, requireManager, (req, res) => {
@@ -815,27 +899,25 @@ function createApp({ redis, mailer, users, config }) {
     }
   }
 
-  async function notifyAllClinicManagers({ title, body, meta = {} }) {
-    const results = await Promise.all(
-      DEMO_MANAGERS.map(async (manager) => {
-        try {
-          const account = await users.findByEmail(manager.email);
-          if (!account?.uid) return null;
-          return publishScheduleNotify({
-            uid: account.uid,
-            title,
-            body,
-            meta: { open: 'ManagerAlerts', ...meta },
-          });
-        } catch {
-          return null;
-        }
-      })
+  async function notifyClinicManagers(branchId, { title, body, meta = {} }) {
+    const uids = new Set(patientPortal.managerUidsFor(branchId));
+    // Known demo managers of this clinic who have not opened the app yet.
+    if (typeof users.findByEmail === 'function') {
+      for (const entry of DEMO_MANAGERS.filter((m) => m.branchId === branchId)) {
+        const account = await users.findByEmail(entry.email).catch(() => null);
+        if (account?.uid) uids.add(account.uid);
+      }
+    }
+    await Promise.all(
+      [...uids].map((uid) => publishScheduleNotify({ uid, title, body, meta: { open: 'ManagerAlerts', ...meta } }))
     );
-    return results.filter(Boolean);
   }
 
   app.patch('/api/manager/alerts/:id', requireUser, requireManager, async (req, res) => {
+    const existing = clinic.getManagerAlert(req.user.branchId, req.params.id);
+    if (existing && existing.targetBranchId !== patientPortal.branchKey(req.user.branchId)) {
+      throw new ApiError(404, 'NOT_FOUND', 'Alert not found.');
+    }
     const item = clinic.updateManagerAlert(req.user.branchId, req.params.id, req.body || {});
     if (!item) throw new ApiError(404, 'NOT_FOUND', 'Alert not found.');
 
@@ -900,7 +982,7 @@ function createApp({ redis, mailer, users, config }) {
       leaveFrom: body.mode === 'leave' ? body.leaveFrom : null,
       leaveTo: body.mode === 'leave' ? body.leaveTo || body.leaveFrom : null,
       doctorName: req.doctor.name,
-      branchId: req.user.branchId || 'br-dubai',
+      branchId: req.doctor.branchId,
       preferDay: body.preferDay || null,
       preferTime: body.preferTime || null,
       reason: body.reason || '',
@@ -924,7 +1006,7 @@ function createApp({ redis, mailer, users, config }) {
 
     // Live notify every clinic manager + the doctor (SSE / in-app feed).
     await Promise.all([
-      notifyAllClinicManagers({ title, body: requestBody, meta }),
+      notifyClinicManagers(created.request.branchId, { title, body: requestBody, meta }),
       publishScheduleNotify({
         uid: req.user.uid,
         title: 'Schedule request sent',
@@ -945,14 +1027,6 @@ function createApp({ redis, mailer, users, config }) {
     const item = clinic.getDoctorScheduleRequest(req.params.id);
     if (!item || (item.doctorUid && item.doctorUid !== req.user.uid)) {
       throw new ApiError(404, 'NOT_FOUND', 'Schedule request not found.');
-    }
-    res.json({ ok: true, item });
-  });
-
-  app.get('/api/manager/doctors/:id', requireUser, requireManager, (req, res) => {
-    const item = clinic.getManagerDoctor(req.params.id, req.user.branchId);
-    if (!item || item.status === 'inactive') {
-      throw new ApiError(404, 'NOT_FOUND', 'Doctor not found.');
     }
     res.json({ ok: true, item });
   });
@@ -993,8 +1067,9 @@ function createApp({ redis, mailer, users, config }) {
     return {
       name,
       specialty,
+      department: String(body?.department || '').trim(),
       photo: body?.photo ? String(body.photo).trim() : null,
-      status: body?.status === 'inactive' ? 'inactive' : 'active',
+      status: body?.status === 'inactive' ? 'inactive' : undefined,
       availability: String(body?.availability || 'Available').trim(),
       schedule: {
         start: String(body?.schedule?.start || firstDay?.start || '09:00 AM').trim(),
@@ -1008,24 +1083,33 @@ function createApp({ redis, mailer, users, config }) {
     };
   }
 
-  app.post('/api/manager/doctors', requireUser, requireManager, (req, res) => {
-    const item = clinic.createManagerDoctor(req.user.branchId, doctorInput(req.body));
-    if (!item) throw new ApiError(404, 'NOT_FOUND', 'Branch not found.');
-    res.status(201).json({ ok: true, item });
+  const oneDoctor = (branchId, id) => {
+    const item = patientPortal.branchDoctors(branchId).find((d) => d.id === id);
+    return item ? manager.doctorView(branchId, item) : null;
+  };
+
+  app.get('/api/manager/doctors/:id', ...managerOnly, (req, res) => {
+    res.json({ ok: true, item: found(oneDoctor(req.user.branchId, req.params.id), 'Doctor not found.') });
   });
 
-  app.patch('/api/manager/doctors/:id', requireUser, requireManager, (req, res) => {
-    const item = clinic.updateManagerDoctor(req.params.id, req.user.branchId, doctorInput(req.body));
-    if (!item || item.status === 'inactive') {
-      throw new ApiError(404, 'NOT_FOUND', 'Doctor not found.');
-    }
-    res.json({ ok: true, item });
+  app.post('/api/manager/doctors', ...managerOnly, async (req, res) => {
+    const doctor = guard(() => patientPortal.saveDoctor(req.user.branchId, doctorInput(req.body)));
+    await patientPortal.flush();
+    res.status(201).json({ ok: true, item: manager.doctorView(req.user.branchId, doctor) });
   });
 
-  app.delete('/api/manager/doctors/:id', requireUser, requireManager, (req, res) => {
-    const item = clinic.deactivateManagerDoctor(req.params.id, req.user.branchId);
-    if (!item) throw new ApiError(404, 'NOT_FOUND', 'Doctor not found.');
-    res.json({ ok: true, item });
+  app.patch('/api/manager/doctors/:id', ...managerOnly, async (req, res) => {
+    const doctor = guard(() => patientPortal.saveDoctor(req.user.branchId, doctorInput(req.body), req.params.id));
+    found(doctor, 'Doctor not found.');
+    await patientPortal.flush();
+    res.json({ ok: true, item: manager.doctorView(req.user.branchId, doctor) });
+  });
+
+  app.delete('/api/manager/doctors/:id', ...managerOnly, async (req, res) => {
+    const doctor = guard(() => patientPortal.deactivateDoctor(req.user.branchId, req.params.id));
+    found(doctor, 'Doctor not found.');
+    await patientPortal.flush();
+    res.json({ ok: true, item: doctor });
   });
 
   // Real-time stream (SSE). Expo Go can also poll /feed; this is for live updates.

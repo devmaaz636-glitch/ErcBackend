@@ -152,7 +152,7 @@ describe('patient portal persistence, follow-ups and documents', () => {
     appointment = booked.json.item;
 
     const other = (await request(server, { path: '/api/patient/catalog', token: 'patient-a' })).json.doctors.find(
-      (item) => item.department === 'Laser' && item.id !== doctor.id && item.workingDays.includes(new Date(`${date}T00:00:00`).getDay())
+      (item) => item.department === 'Laser Treatments' && item.id !== doctor.id && item.workingDays.includes(new Date(`${date}T00:00:00`).getDay())
     );
     if (other) {
       const clash = await request(server, {

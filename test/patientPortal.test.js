@@ -126,7 +126,7 @@ describe('patient portal API (small → large)', () => {
 
   it('rejects past booking dates and returns no past slots', async () => {
     const catalog = await request(server, { path: '/api/patient/catalog', token: 'patient-a' });
-    const treatment = catalog.json.treatments.find((item) => item.department === 'Laser');
+    const treatment = catalog.json.treatments.find((item) => item.department === 'Laser Treatments');
     const doctor = catalog.json.doctors.find((item) => item.department === treatment.department);
     const past = yesterdayKey();
 
@@ -148,8 +148,8 @@ describe('patient portal API (small → large)', () => {
 
   it('books, reschedules, scopes by patient, ranks popular, then cancels', async () => {
     const catalog = await request(server, { path: '/api/patient/catalog', token: 'patient-a' });
-    const laser = catalog.json.treatments.find((item) => item.department === 'Laser');
-    const hair = catalog.json.treatments.find((item) => item.department === 'Hair');
+    const laser = catalog.json.treatments.find((item) => item.department === 'Laser Treatments');
+    const hair = catalog.json.treatments.find((item) => item.department === 'Hair Transplant');
     const laserDoctor = catalog.json.doctors.find((item) => item.department === laser.department);
     const hairDoctor = catalog.json.doctors.find((item) => item.department === hair.department);
 

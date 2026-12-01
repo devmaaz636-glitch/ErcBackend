@@ -147,6 +147,16 @@ describe('clinic API routes', () => {
     assert.equal(profile.json.user.role, 'clinic_manager');
     assert.equal(profile.json.user.branchId, 'br-dubai');
 
+    // Nothing is invented: a request exists only once a patient books.
+    const empty = await request(server, { path: '/api/manager/dashboard', token });
+    assert.equal(empty.json.pendingApprovals, 0);
+    assert.deepEqual(empty.json.appointmentRequests, []);
+    const booking = await request(server, {
+      method: 'POST', path: '/api/patient/appointments', token: 'patient-token',
+      body: { treatmentId: 'laser-hair-removal', doctorId: 'dr-sarah-malik', date: '2027-01-05', time: '09:00 AM' },
+    });
+    assert.equal(booking.status, 201);
+
     const dashboard = await request(server, { path: '/api/manager/dashboard', token });
     assert.equal(dashboard.status, 200);
     assert.equal(dashboard.json.clinic.id, 'br-dubai');
@@ -206,11 +216,11 @@ describe('clinic API routes', () => {
       method: 'PATCH',
       path: `/api/manager/appointment-requests/${requestId}`,
       token,
-      body: { action: 'reschedule', requestedDate: '2026-10-30', requestedTime: '10:00 AM' },
+      body: { action: 'reschedule', requestedDate: '2027-01-08', requestedTime: '10:00 AM' },
     });
     assert.equal(rescheduled.status, 200);
     assert.equal(rescheduled.json.item.status, 'rescheduled');
-    assert.equal(rescheduled.json.item.requestedDate, '2026-10-30');
+    assert.equal(rescheduled.json.item.requestedDate, '2027-01-08');
 
     const adminDashboard = await request(server, { path: '/api/clinic/dashboard', token });
     assert.equal(adminDashboard.status, 403);
@@ -224,7 +234,7 @@ describe('clinic API routes', () => {
     assert.equal(catalog.status, 200);
     assert.ok(catalog.json.treatments.length > 0);
 
-    const treatment = catalog.json.treatments.find((item) => item.department === 'Laser');
+    const treatment = catalog.json.treatments.find((item) => item.department === 'Laser Treatments');
     const doctor = catalog.json.doctors.find((item) => item.department === treatment.department);
     const availability = await request(server, {
       path: `/api/patient/availability?doctorId=${doctor.id}&date=2027-01-04`,
@@ -242,7 +252,7 @@ describe('clinic API routes', () => {
 
     const appointments = await request(server, { path: '/api/patient/appointments', token });
     assert.equal(appointments.status, 200);
-    assert.equal(appointments.json.items.length, 1);
+    assert.ok(appointments.json.items.some((item) => item.id === created.json.item.id));
 
     const cancelled = await request(server, {
       method: 'PATCH', path: `/api/patient/appointments/${created.json.item.id}`, token,

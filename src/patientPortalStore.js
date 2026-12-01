@@ -18,7 +18,7 @@ const TREATMENTS = [
     id: 'laser-hair-removal',
     category: 'laser',
     name: 'Laser Hair Removal',
-    department: 'Laser',
+    department: 'Laser Treatments',
     description: 'A tailored laser plan for smoother, clearer-looking skin.',
     durationMin: 30,
     price: 600,
@@ -29,7 +29,7 @@ const TREATMENTS = [
     id: 'laser-rejuvenation',
     category: 'laser',
     name: 'Laser Skin Rejuvenation',
-    department: 'Laser',
+    department: 'Laser Treatments',
     description: 'Target tone, texture and pigmentation with specialist laser care.',
     durationMin: 45,
     price: 750,
@@ -39,7 +39,7 @@ const TREATMENTS = [
     id: 'hair-prp',
     category: 'hair',
     name: 'Hair PRP',
-    department: 'Hair',
+    department: 'Hair Transplant',
     description: 'Support healthier, fuller-looking hair with PRP treatment.',
     durationMin: 45,
     price: 800,
@@ -49,7 +49,7 @@ const TREATMENTS = [
     id: 'dermal-fillers',
     category: 'fillers',
     name: 'Dermal Fillers',
-    department: 'Injectables',
+    department: 'Cosmetic Injectables',
     description: 'A clinician-led injectable plan tailored to your natural features.',
     durationMin: 40,
     price: 900,
@@ -70,11 +70,11 @@ const TREATMENTS = [
 // `email` links a doctor's login to their record (a `doctorId` custom claim
 // also works). It is never sent to patients.
 const DOCTORS = [
-  { email: 'ercdoctor@gmail.com', id: 'dr-ahmed-khan', name: 'Dr. Ahmed Khan', department: 'Laser', specialty: 'Laser Specialist', workingDays: [1, 2, 3, 4, 5, 6] },
-  { id: 'dr-sarah-malik', name: 'Dr. Sarah Malik', department: 'Laser', specialty: 'Laser Specialist', workingDays: [1, 2, 4, 5, 6] },
-  { id: 'dr-yusuf-alharbi', name: 'Dr. Yusuf Alharbi', department: 'Hair', specialty: 'Hair Specialist', workingDays: [2, 3, 4, 5, 6] },
-  { id: 'dr-maya-quinn', name: 'Dr. Maya Quinn', department: 'Injectables', specialty: 'Injectables Specialist', workingDays: [1, 3, 4, 5, 6] },
-  { id: 'dr-hana-farouk', name: 'Dr. Hana Farouk', department: 'Plastic Surgery', specialty: 'Plastic Surgeon', workingDays: [1, 2, 3, 5, 6] },
+  { email: 'ercdoctor@gmail.com', id: 'dr-ahmed-khan', branchId: 'br-dubai', name: 'Dr. Ahmed Khan', department: 'Laser Treatments', specialty: 'Laser Specialist', workingDays: [1, 2, 3, 4, 5, 6] },
+  { id: 'dr-sarah-malik', branchId: 'br-dubai', name: 'Dr. Sarah Malik', department: 'Laser Treatments', specialty: 'Laser Specialist', workingDays: [1, 2, 4, 5, 6] },
+  { id: 'dr-yusuf-alharbi', branchId: 'br-dubai', name: 'Dr. Yusuf Alharbi', department: 'Hair Transplant', specialty: 'Hair Specialist', workingDays: [2, 3, 4, 5, 6] },
+  { id: 'dr-maya-quinn', branchId: 'br-dubai', name: 'Dr. Maya Quinn', department: 'Cosmetic Injectables', specialty: 'Injectables Specialist', workingDays: [1, 3, 4, 5, 6] },
+  { id: 'dr-hana-farouk', branchId: 'br-dubai', name: 'Dr. Hana Farouk', department: 'Plastic Surgery', specialty: 'Plastic Surgeon', workingDays: [1, 2, 3, 5, 6] },
 ];
 
 const SLOTS = ['09:00 AM', '10:00 AM', '11:00 AM', '12:00 PM', '02:00 PM', '03:00 PM', '04:00 PM'];
@@ -125,6 +125,20 @@ const REGIONS = [
   { key: 'Pakistan', currency: 'PKR', factor: 75, flag: '🇵🇰' },
   { key: 'USA', currency: 'USD', factor: 0.27, flag: '🇺🇸' },
 ];
+
+// Booking-screen branch ids that mean the same clinic as a manager branch id.
+const BRANCH_ALIASES = { 'br-viera': 'br-nyc', 'br-islamabad': 'br-lahore' };
+const branchKey = (value) => BRANCH_ALIASES[value] || value || '';
+
+// Departments the patient app has dedicated category chips for.
+const CATEGORY_IDS = {
+  'Laser Treatments': 'laser',
+  'Hair Transplant': 'hair',
+  'Cosmetic Injectables': 'fillers',
+  'Plastic Surgery': 'facelift',
+};
+const categoryIdFor = (department) =>
+  CATEGORY_IDS[department] || String(department || 'other').toLowerCase().replace(/[^a-z0-9]+/g, '-');
 
 const ACTIVE_STATUSES = ['pending', 'upcoming'];
 const WEEKDAY_KEYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
@@ -189,6 +203,12 @@ function createPatientPortalStore({ redis } = {}) {
   const medicalByPatient = new Map();
   const doctorUids = new Map();
   let scheduleRequests = [];
+  // Seeded on first run, then owned by the clinic managers and saved.
+  let doctors = DOCTORS.map((item) => ({ ...item, status: 'active' }));
+  let customTreatments = [];
+  let treatmentOverrides = {}; // { branchId: { treatmentId: patch } }
+  let removedTreatments = {}; // { branchId: [treatmentId] }
+  const managerUids = new Map(); // uid -> branchId
 
   function appointments(uid) {
     if (!appointmentsByPatient.has(uid)) appointmentsByPatient.set(uid, []);
@@ -210,6 +230,11 @@ function createPatientPortalStore({ redis } = {}) {
       medical: Object.fromEntries(medicalByPatient),
       doctorUids: Object.fromEntries(doctorUids),
       scheduleRequests,
+      doctors,
+      customTreatments,
+      treatmentOverrides,
+      removedTreatments,
+      managerUids: Object.fromEntries(managerUids),
     });
   }
 
@@ -243,15 +268,61 @@ function createPatientPortalStore({ redis } = {}) {
         doctorUids.set(doctorId, uid);
       }
       scheduleRequests = Array.isArray(data.scheduleRequests) ? data.scheduleRequests : [];
+      if (Array.isArray(data.doctors) && data.doctors.length) doctors = data.doctors;
+      customTreatments = data.customTreatments || [];
+      treatmentOverrides = data.treatmentOverrides || {};
+      removedTreatments = data.removedTreatments || {};
+      for (const [uid, branchId] of Object.entries(data.managerUids || {})) managerUids.set(uid, branchId);
     } catch (error) {
       console.error(`[patient-portal] could not load saved data: ${error.message}`);
     }
   })();
 
+  // ── Branch catalog ───
+  function treatmentsFor(branchId) {
+    const key = branchKey(branchId);
+    const overrides = treatmentOverrides[key] || {};
+    const removed = new Set(removedTreatments[key] || []);
+    const shared = TREATMENTS.map((item) => ({ ...item, ...(overrides[item.id] || {}) }));
+    const custom = customTreatments.filter((item) => !key || item.branchId === key);
+    return [...custom, ...shared]
+      .filter((item) => !removed.has(item.id))
+      .map((item) => ({ ...item, category: categoryIdFor(item.department) }));
+  }
+
+  const anyTreatment = (id) =>
+    customTreatments.find((item) => item.id === id) || TREATMENTS.find((item) => item.id === id) || null;
+
+  const activeDoctors = (branchId) =>
+    doctors.filter(
+      (item) => item.status !== 'inactive' && (!branchId || item.branchId === branchKey(branchId))
+    );
+
+  const doctorById = (id) => doctors.find((item) => item.id === id) || null;
+
+  const canPerform = (doctor, treatment) =>
+    treatment.doctorIds?.length
+      ? treatment.doctorIds.includes(doctor.id)
+      : doctor.department === treatment.department;
+
+  const appointmentBranch = (item) => doctorById(item.doctorId)?.branchId || branchKey(item.branchId);
+
+  function categoriesFor(list) {
+    const known = new Map(CATEGORIES.map((item) => [item.id, item]));
+    return [...new Set(list.map((item) => item.category))].map(
+      (id) =>
+        known.get(id) || {
+          id,
+          label: list.find((item) => item.category === id).department,
+          section: list.find((item) => item.category === id).department,
+        }
+    );
+  }
+
   // ── Rules ──────────────────────────────────────────────────────────────────
   function availableSlots(doctorId, date) {
-    const doctor = DOCTORS.find((item) => item.id === doctorId);
-    if (!doctor || !isoDate(date) || isPastDate(date)) return [];
+    const doctor = doctorById(doctorId);
+    if (!doctor || doctor.status === 'inactive' || !isoDate(date) || isPastDate(date)) return [];
     const weekday = new Date(`${date}T00:00:00`).getDay();
     if (onLeave(doctorId, date)) return [];
     const hours = approvedHours(doctorId);
@@ -296,6 +367,8 @@ function createPatientPortalStore({ redis } = {}) {
 
   // ── Doctors, schedule and leave ────────────────────────────────────────────
   function approvedHours(doctorId) {
+    const own = doctorById(doctorId)?.weeklySchedule;
+    if (own) return own;
     const approved = scheduleRequests
       .filter((r) => r.doctorId === doctorId && r.mode !== 'leave' && r.status === 'approved' && r.weeklySchedule)
       .sort((a, b) => String(b.decidedAt || '').localeCompare(String(a.decidedAt || '')));
@@ -315,7 +388,8 @@ function createPatientPortalStore({ redis } = {}) {
   }
 
   function publicDoctor(doctor) {
-    const { email, ...rest } = doctor;
+    // Login email and private contact details never go to patients.
+    const { email, contact, weeklySchedule, ...rest } = doctor;
     const hours = approvedHours(doctor.id);
     return {
       ...rest,
@@ -370,7 +444,7 @@ function createPatientPortalStore({ redis } = {}) {
     };
   }
 
-  function popularTreatments() {
+  function popularTreatments(branchId) {
     const counts = new Map();
     for (const list of appointmentsByPatient.values()) {
       for (const apt of list) {
@@ -378,7 +452,7 @@ function createPatientPortalStore({ redis } = {}) {
         counts.set(apt.treatmentId, (counts.get(apt.treatmentId) || 0) + 1);
       }
     }
-    const ranked = TREATMENTS
+    const ranked = treatmentsFor(branchId)
       .map((item) => ({ ...item, bookingCount: counts.get(item.id) || 0 }))
       .sort((a, b) => {
         if (b.bookingCount !== a.bookingCount) return b.bookingCount - a.bookingCount;
@@ -412,7 +486,7 @@ function createPatientPortalStore({ redis } = {}) {
     }
     const items = [];
     for (const [treatmentId, list] of byTreatment) {
-      const treatment = TREATMENTS.find((entry) => entry.id === treatmentId);
+      const treatment = anyTreatment(treatmentId);
       const total = Number(treatment?.sessions || Math.max(...list.map((a) => Number(a.sessions) || 1)));
       const completed = list.filter((a) => a.status === 'completed');
       const next = list
@@ -453,8 +527,8 @@ function createPatientPortalStore({ redis } = {}) {
     findDoctor({ doctorId, email } = {}) {
       const mail = String(email || '').trim().toLowerCase();
       return (
-        DOCTORS.find((item) => doctorId && item.id === doctorId) ||
-        DOCTORS.find((item) => mail && item.email === mail) ||
+        activeDoctors().find((item) => doctorId && item.id === doctorId) ||
+        activeDoctors().find((item) => mail && item.email === mail) ||
         null
       );
     },
@@ -607,11 +681,15 @@ function createPatientPortalStore({ redis } = {}) {
       const index = scheduleRequests.findIndex((r) => r.id === request.id);
       if (index >= 0) scheduleRequests[index] = { ...scheduleRequests[index], ...request };
       else scheduleRequests.unshift({ ...request });
+      if (request.mode !== 'leave' && request.status === 'approved' && request.weeklySchedule) {
+        const doctor = doctorById(request.doctorId);
+        if (doctor) doctor.weeklySchedule = request.weeklySchedule;
+      }
       persist();
     },
     allScheduleRequests: () => scheduleRequests.slice(),
     doctorSchedule(doctorId) {
-      const doctor = DOCTORS.find((item) => item.id === doctorId);
+      const doctor = doctorById(doctorId);
       const mine = scheduleRequests.filter((r) => r.doctorId === doctorId);
       return {
         weeklySchedule: approvedHours(doctorId) || defaultWeekly(doctor),
@@ -619,16 +697,140 @@ function createPatientPortalStore({ redis } = {}) {
         latestHoursRequest: mine.find((r) => r.mode !== 'leave') || null,
       };
     },
-    catalog() {
+    catalog({ branchId } = {}) {
+      const treatments = treatmentsFor(branchId);
       return {
-        treatments: TREATMENTS,
-        doctors: DOCTORS.map(publicDoctor),
-        categories: CATEGORIES,
+        treatments,
+        doctors: activeDoctors(branchId).map(publicDoctor),
+        categories: categoriesFor(treatments),
         banners: BANNERS,
         clinics: CLINICS,
         regions: REGIONS,
-        popular: popularTreatments(),
+        popular: popularTreatments(branchId),
       };
+    },
+
+    // ── Clinic manager ──
+    branchKey,
+    regions: REGIONS,
+    rememberManager(uid, branchId) {
+      if (!uid || managerUids.get(uid) === branchId) return;
+      managerUids.set(uid, branchId);
+      persist();
+    },
+    managerUidsFor: (branchId) =>
+      [...managerUids.entries()].filter(([, branch]) => branch === branchKey(branchId)).map(([uid]) => uid),
+    /** A doctor who has never signed in cannot confirm, so the manager may. */
+    doctorHasLogin: (doctorId) => doctorUids.has(doctorId) || doctorById(doctorId)?.email === 'ercdoctor@gmail.com',
+    branchDoctors: (branchId) => activeDoctors(branchId),
+    doctorRecord: doctorById,
+    saveDoctor(branchId, input, id) {
+      let doctor = id ? doctorById(id) : null;
+      if (id && (!doctor || doctor.branchId !== branchKey(branchId))) return null;
+      const email = String(input.contact?.email || '').trim().toLowerCase();
+      if (email && doctors.some((item) => item.id !== id && item.status !== 'inactive' && item.email === email)) {
+        throw bookingError('EMAIL_IN_USE', 'Another doctor already uses this email.');
+      }
+      if (!doctor) {
+        doctor = { id: `dr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, branchId: branchKey(branchId), status: 'active' };
+        doctors.push(doctor);
+      }
+      const weekly = input.weeklySchedule || doctor.weeklySchedule || null;
+      Object.assign(doctor, {
+        name: input.name,
+        specialty: input.specialty,
+        department: input.department || doctor.department || input.specialty,
+        photo: input.photo !== undefined ? input.photo : doctor.photo || null,
+        contact: input.contact || doctor.contact || { phone: '', email: '' },
+        // Keep an existing login link when the form leaves the email empty.
+        email: email || doctor.email || '',
+        status: input.status || doctor.status,
+        weeklySchedule: weekly,
+        workingDays: weekly
+          ? WEEKDAY_KEYS.map((key, index) => (weekly[key]?.enabled ? index : null)).filter((v) => v !== null)
+          : doctor.workingDays || [1, 2, 3, 4, 5, 6],
+      });
+      persist();
+      return doctor;
+    },
+    deactivateDoctor(branchId, id) {
+      const doctor = doctorById(id);
+      if (!doctor || doctor.branchId !== branchKey(branchId)) return null;
+      const today = todayKey();
+      const open = doctorAppointments(id).filter((a) => ACTIVE_STATUSES.includes(a.status) && a.date >= today);
+      if (open.length) {
+        throw bookingError(
+          'DOCTOR_HAS_APPOINTMENTS',
+          `${doctor.name} still has ${open.length} open appointment(s). Reschedule or cancel them first.`
+        );
+      }
+      doctor.status = 'inactive';
+      persist();
+      return doctor;
+    },
+    branchTreatments: (branchId) => treatmentsFor(branchId),
+    saveTreatment(branchId, input, id) {
+      const key = branchKey(branchId);
+      if (!id) {
+        const created = { id: `tx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, branchId: key, ...input };
+        customTreatments.unshift(created);
+        persist();
+        return created.id;
+      }
+      if (!treatmentsFor(key).some((item) => item.id === id)) return null;
+      const custom = customTreatments.find((item) => item.id === id && item.branchId === key);
+      if (custom) Object.assign(custom, input);
+      else {
+        treatmentOverrides[key] = treatmentOverrides[key] || {};
+        treatmentOverrides[key][id] = { ...(treatmentOverrides[key][id] || {}), ...input };
+      }
+      persist();
+      return id;
+    },
+    removeTreatment(branchId, id) {
+      const key = branchKey(branchId);
+      if (!treatmentsFor(key).some((item) => item.id === id)) return false;
+      if (customTreatments.some((item) => item.id === id && item.branchId === key)) {
+        customTreatments = customTreatments.filter((item) => item.id !== id);
+      } else {
+        removedTreatments[key] = [...(removedTreatments[key] || []), id];
+      }
+      persist();
+      return true;
+    },
+    branchAppointments(branchId) {
+      return [...appointmentsByPatient.values()]
+        .flat()
+        .filter((item) => appointmentBranch(item) === branchKey(branchId))
+        .sort((a, b) => sortKey(a).localeCompare(sortKey(b)))
+        .map((item) => withDocument(item.patientUid, item));
+    },
+    managerUpdateAppointment(branchId, id, input = {}) {
+      const item = this.branchAppointments(branchId).find((entry) => entry.id === id);
+      if (!item) return null;
+      const action = String(input.action || '').toLowerCase();
+      const record = appointments(item.patientUid).find((entry) => entry.id === id);
+      if (action === 'approve') {
+        if (this.doctorHasLogin(record.doctorId)) {
+          throw bookingError('DOCTOR_CONFIRMS', `${record.doctorName} confirms their own bookings.`);
+        }
+        return this.doctorUpdateAppointment(record.doctorId, id, { action: 'confirm' });
+      }
+      if (action === 'reject') {
+        return this.doctorUpdateAppointment(record.doctorId, id, {
+          action: 'cancel',
+          reason: String(input.reason || '').trim() || 'Declined by the clinic',
+        });
+      }
+      if (action === 'reschedule') {
+        const updated = this.doctorUpdateAppointment(record.doctorId, id, { ...input, action: 'reschedule' });
+        // The doctor still has to confirm a time the manager chose.
+        record.status = 'pending';
+        record.rescheduledBy = 'manager';
+        persist();
+        return { ...updated, status: 'pending', rescheduledBy: 'manager' };
+      }
+      throw bookingError('INVALID_ACTION', 'Unsupported appointment action.');
     },
     availability(doctorId, date) {
       return { slots: availableSlots(doctorId, date) };
@@ -666,11 +868,14 @@ function createPatientPortalStore({ redis } = {}) {
       return { doc, replaced };
     },
     createAppointment(uid, profile, input = {}) {
-      const treatment = TREATMENTS.find((item) => item.id === input.treatmentId);
-      const doctor = DOCTORS.find((item) => item.id === input.doctorId);
+      const doctor = activeDoctors().find((item) => item.id === input.doctorId);
+      const treatment = doctor ? treatmentsFor(doctor.branchId).find((item) => item.id === input.treatmentId) : null;
+      if (doctor && input.branchId && branchKey(input.branchId) !== doctor.branchId) {
+        throw bookingError('INVALID_BOOKING', 'This doctor does not work at your selected clinic.');
+      }
       const date = isoDate(input.date);
       const time = String(input.time || '').trim();
-      if (!treatment || !doctor || !date || !time || doctor.department !== treatment.department) {
+      if (!treatment || !doctor || !date || !time || !canPerform(doctor, treatment)) {
         throw bookingError('INVALID_BOOKING', 'Choose a treatment, eligible doctor, date and available time.');
       }
       if (isPastDate(date)) {
@@ -704,7 +909,7 @@ function createPatientPortalStore({ redis } = {}) {
         endTime: endTime(time, treatment.durationMin),
         status: 'pending',
         notes: String(input.notes || '').trim(),
-        branchId: String(input.branchId || ''),
+        branchId: doctor.branchId,
         createdAt: now,
         updatedAt: now,
       };

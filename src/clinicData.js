@@ -2260,11 +2260,7 @@ function createClinicStore(options = {}) {
     listManagerAlerts(branchId) {
       const branch = branchById(branchId);
       const items = managerAlertsSeed
-        .filter((alert) => {
-          // Doctor schedule/leave requests must reach every clinic manager in realtime.
-          if (alert.type === 'doctor_schedule') return true;
-          return !alert.targetBranchId || alert.targetBranchId === branchId;
-        })
+        .filter((alert) => alert.type === 'doctor_schedule' && alert.targetBranchId === branchId)
         .map((alert) => this.hydrateManagerAlert(alert, branchId));
       const unread = items.filter((item) => item.status === 'unread').length;
       const actionNeeded = items.filter((item) => item.actionNeeded).length;
@@ -2814,10 +2810,15 @@ function createClinicStore(options = {}) {
     /** Re-load a saved request after a restart; pending ones get their manager alert back. */
     restoreDoctorScheduleRequest(saved) {
       if (!saved?.id || doctorScheduleRequests.some((item) => item.id === saved.id)) return;
-      if (saved.status === 'pending') {
-        this.createDoctorScheduleRequest(saved);
-      } else {
-        doctorScheduleRequests.push({ ...saved });
+      this.createDoctorScheduleRequest(saved);
+      if (saved.status !== 'pending') {
+        // Keep the decision in the manager's history.
+        Object.assign(doctorScheduleRequests[0], saved);
+        Object.assign(managerAlertsSeed[0], {
+          status: saved.status === 'approved' ? 'reviewed' : 'declined',
+          actionNeeded: false,
+          resolvedAction: saved.status === 'approved' ? 'approve' : 'decline',
+        });
       }
     },
     listDoctorScheduleRequests({ doctorUid, branchId } = {}) {
