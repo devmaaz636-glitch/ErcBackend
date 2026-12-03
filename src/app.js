@@ -2,10 +2,14 @@ const express = require('express');
 const cors = require('cors');
 const { createPasswordReset, ResetError } = require('./passwordReset');
 const { createNotifications } = require('./notifications');
-const { createClinicStore } = require('./clinicData');
+const { createStaffRequests } = require('./staffRequests');
+const { createAdminService } = require('./adminService');
 const { createPatientPortalStore } = require('./patientPortalStore');
 const { createManagerService } = require('./managerService');
-const { DEMO_MANAGERS } = require('./demoManagers');
+const { createRedisStorage } = require('./storage/redisStorage');
+const { createRedisFileStore } = require('./storage/fileStore');
+const { registerDoctorLogins } = require('./doctorLogins');
+const { registerAccountDeletion } = require('./accountDeletion');
 
 class ApiError extends Error {
   constructor(status, code, message) {
@@ -15,7 +19,14 @@ class ApiError extends Error {
   }
 }
 
-function createApp({ redis, mailer, users, config }) {
+function createApp({
+  redis,
+  mailer,
+  users,
+  config,
+  storage = createRedisStorage(redis),
+  files = createRedisFileStore(redis),
+}) {
   const app = express();
   const corsOrigins = config.corsOrigins || ['*'];
   app.disable('x-powered-by');
@@ -65,30 +76,25 @@ function createApp({ redis, mailer, users, config }) {
       return null;
     },
   });
-  const clinic = createClinicStore();
-  const patientPortal = createPatientPortalStore({ redis });
-  const documentKey = (id) => `patient-doc:${id}`;
+  const patientPortal = createPatientPortalStore({ storage });
+  const staff = createStaffRequests({ getBranch: (id) => patientPortal.branch(id) });
   const ready = patientPortal.ready.then(() => {
     patientPortal
       .allScheduleRequests()
       .reverse()
-      .forEach((saved) => clinic.restoreDoctorScheduleRequest(saved));
+      .forEach((saved) => staff.restoreDoctorScheduleRequest(saved));
   });
   const DOCUMENT_TYPES = new Set(['application/pdf', 'image/jpeg', 'image/png', 'image/webp']);
   const MAX_DOCUMENT_BYTES = 5 * 1024 * 1024;
 
   const clientIp = (req) => req.ip || req.socket.remoteAddress || 'unknown';
-  const patientProfileKey = (uid) => `patient-profile:${uid}`;
 
-  async function getPatientProfile(uid) {
-    const stored = await redis.get(patientProfileKey(uid));
-    return stored ? JSON.parse(stored) : null;
-  }
+  const getPatientProfile = (uid) => storage.getProfile(uid);
 
   async function savePatientProfile(uid, profile) {
     const existing = (await getPatientProfile(uid)) || {};
     const updated = { ...existing, ...profile };
-    await redis.set(patientProfileKey(uid), JSON.stringify(updated));
+    await storage.saveProfile(uid, updated);
     return updated;
   }
 
@@ -204,27 +210,6 @@ function createApp({ redis, mailer, users, config }) {
     }
   });
 
-  /** Demo clinic-manager email/password login (creates/repairs Auth user + returns custom token). */
-  app.post('/api/auth/demo-login', async (req, res) => {
-    if (typeof users.ensureDemoManagerLogin !== 'function') {
-      throw new ApiError(503, 'DEMO_LOGIN_UNAVAILABLE', 'Demo login is not available.');
-    }
-    const email = String(req.body?.email || '').trim();
-    const password = String(req.body?.password || '');
-    if (!email || !password) {
-      throw new ApiError(400, 'INVALID_CREDENTIALS', 'Email and password are required.');
-    }
-    try {
-      const result = await users.ensureDemoManagerLogin(email, password);
-      res.json({ ok: true, ...result });
-    } catch (error) {
-      if (error?.code === 'DEMO_UNKNOWN' || error?.code === 'DEMO_BAD_PASSWORD') {
-        throw new ApiError(401, 'INVALID_CREDENTIALS', 'Email or password is incorrect.');
-      }
-      throw error;
-    }
-  });
-
   app.get('/api/me', requireUser, async (req, res) => {
     const profile =
       req.user.role === 'patient' ? await getPatientProfile(req.user.uid) : null;
@@ -233,8 +218,7 @@ function createApp({ redis, mailer, users, config }) {
         ? patientPortal.findDoctor({ doctorId: req.user.doctorId, email: req.user.email })
         : null;
     const branchId = req.user.branchId || req.user.clinicId || null;
-    const branch =
-      branchId && typeof clinic.getBranch === 'function' ? clinic.getBranch(branchId) : null;
+    const branch = branchId ? patientPortal.branch(branchId) : null;
     const region =
       req.user.region ||
       profile?.region ||
@@ -285,13 +269,12 @@ function createApp({ redis, mailer, users, config }) {
 
   // Patient portal. Patient identity always comes from the verified token;
   // callers cannot read or change another patient's appointments/documents.
-  app.use(['/api/patient', '/api/doctor', '/api/manager'], (_req, _res, next) => {
+  app.use(['/api/patient', '/api/doctor', '/api/manager', '/api/admin', '/api/me'], (_req, _res, next) => {
     ready.then(() => next(), next);
   });
 
   // ── Doctor and treatment photos ──
   // Uploaded by staff, readable by anyone holding the random id (catalog pictures).
-  const imageKey = (id) => `image:${id}`;
   const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
 
   /** Trust the file's own bytes rather than the declared type. */
@@ -308,12 +291,12 @@ function createApp({ redis, mailer, users, config }) {
     if (!imageType(buffer)) throw new ApiError(400, 'INVALID_IMAGE', 'Upload a JPG, PNG or WebP picture.');
     if (buffer.length > MAX_IMAGE_BYTES) throw new ApiError(400, 'IMAGE_TOO_LARGE', 'Pictures can be up to 3 MB.');
     const id = require('node:crypto').randomUUID();
-    await redis.set(imageKey(id), buffer.toString('base64'));
+    await files.put('image', id, buffer.toString('base64'), imageType(buffer));
     res.status(201).json({ ok: true, url: `/api/images/${id}` });
   });
 
   app.get('/api/images/:id', async (req, res) => {
-    const data = /^[0-9a-f-]{36}$/.test(req.params.id) ? await redis.get(imageKey(req.params.id)) : null;
+    const data = /^[0-9a-f-]{36}$/.test(req.params.id) ? await files.get('image', req.params.id) : null;
     if (!data) throw new ApiError(404, 'NOT_FOUND', 'Picture not found.');
     const buffer = Buffer.from(data, 'base64');
     res.set('Content-Type', imageType(buffer) || 'application/octet-stream');
@@ -385,7 +368,7 @@ function createApp({ redis, mailer, users, config }) {
   app.get('/api/doctor/me', ...doctorOnly, (req, res) => {
     const { id, name, specialty, department } = req.doctor;
     const branchId = req.user.branchId || 'br-dubai';
-    const branch = clinic.getBranch(branchId);
+    const branch = patientPortal.branch(branchId);
     res.json({
       ok: true,
       doctor: { id, name, specialty, department, email: req.user.email, branchId, branchName: branch?.name || '' },
@@ -434,7 +417,7 @@ function createApp({ redis, mailer, users, config }) {
     const detail = patientPortal.doctorAppointment(req.doctor.id, req.params.id);
     const meta = detail?.appointment?.document;
     if (!meta) throw new ApiError(404, 'NOT_FOUND', 'No document attached.');
-    const data = await redis.get(documentKey(meta.id));
+    const data = await files.get('document', meta.id);
     if (!data) throw new ApiError(404, 'NOT_FOUND', 'Document file is no longer available.');
     res.json({ ok: true, name: meta.name, mimeType: meta.mimeType, data });
   });
@@ -627,16 +610,16 @@ function createApp({ redis, mailer, users, config }) {
       if (error?.code === 'NOT_FOUND') throw new ApiError(404, 'NOT_FOUND', error.message);
       throw error;
     }
-    await redis.set(documentKey(result.doc.id), data);
-    await Promise.all(result.replaced.map((oldId) => redis.del(documentKey(oldId)).catch(() => {})));
+    await files.put('document', result.doc.id, data, mimeType);
     await patientPortal.flush();
+    await Promise.all(result.replaced.map((oldId) => files.remove('document', oldId).catch(() => {})));
     res.status(201).json({ ok: true, item: result.doc });
   });
 
   app.get('/api/patient/documents/:id/content', requireUser, requireRole('patient'), async (req, res) => {
     const doc = patientPortal.getDocument(req.user.uid, req.params.id);
     if (!doc) throw new ApiError(404, 'NOT_FOUND', 'Document not found.');
-    const data = await redis.get(documentKey(doc.id));
+    const data = await files.get('document', doc.id);
     if (!data) throw new ApiError(404, 'NOT_FOUND', 'Document file is no longer available.');
     res.json({ ok: true, name: doc.name, mimeType: doc.mimeType, data });
   });
@@ -683,56 +666,210 @@ function createApp({ redis, mailer, users, config }) {
     res.json({ ok: true, ...result });
   });
 
-  // ── Clinic domain (dynamic dashboard / appointments / branches / managers) ──
-  app.get('/api/clinic/dashboard', requireUser, requireRole('admin'), (_req, res) => {
-    res.json({ ok: true, ...clinic.getDashboard() });
+  // ── Head-office admin ──
+  const admin = createAdminService({ store: patientPortal, users });
+  const adminOnly = [requireUser, requireRole('admin')];
+  const ADMIN_ERRORS = new Set(['INVALID_INPUT', 'NAME_IN_USE', 'BRANCH_HAS_APPOINTMENTS', 'EMAIL_EXISTS', 'LAST_MANAGER']);
+  const run = async (task) => {
+    try {
+      return await task();
+    } catch (error) {
+      if (ADMIN_ERRORS.has(error?.code)) throw new ApiError(400, error.code, error.message);
+      throw error;
+    }
+  };
+  const must = (item, message) => {
+    if (!item) throw new ApiError(404, 'NOT_FOUND', message);
+    return item;
+  };
+  const regionOf = (req) => String(req.query?.region || '').trim();
+
+  app.get('/api/admin/dashboard', ...adminOnly, async (req, res) => {
+    res.json({ ok: true, ...(await admin.dashboard(regionOf(req))) });
   });
 
-  app.get('/api/clinic/appointments', requireUser, requireRole('admin'), (_req, res) => {
-    res.json({ ok: true, ...clinic.listAppointments() });
+  app.get('/api/admin/appointments', ...adminOnly, (req, res) => {
+    const items = admin.appointments({ region: regionOf(req), branchId: String(req.query?.branchId || '') });
+    res.json({ ok: true, regions: patientPortal.regions.map((r) => r.key), items });
   });
 
-  app.get('/api/clinic/appointments/:id', requireUser, requireRole('admin'), (req, res) => {
-    const item = clinic.getAppointment(req.params.id);
-    if (!item) throw new ApiError(404, 'NOT_FOUND', 'Appointment not found.');
+  app.get('/api/admin/appointments/:id', ...adminOnly, (req, res) => {
+    const item = admin.appointments().find((a) => a.id === req.params.id);
+    res.json({ ok: true, item: must(item, 'Appointment not found.') });
+  });
+
+  app.get('/api/admin/branches', ...adminOnly, async (req, res) => {
+    res.json({
+      ok: true,
+      regions: patientPortal.regions.map((r) => r.key),
+      items: await admin.listBranches(regionOf(req)),
+    });
+  });
+
+  app.get('/api/admin/branches/:id', ...adminOnly, async (req, res) => {
+    res.json({ ok: true, item: must(await admin.getBranch(req.params.id), 'Branch not found.') });
+  });
+
+  app.post('/api/admin/branches', ...adminOnly, async (req, res) => {
+    const branch = await run(() => patientPortal.saveBranch(admin.branchInput(req.body || {})));
+    await patientPortal.flush();
+    res.status(201).json({ ok: true, item: await admin.getBranch(branch.id) });
+  });
+
+  app.patch('/api/admin/branches/:id', ...adminOnly, async (req, res) => {
+    const current = must(patientPortal.branch(req.params.id), 'Branch not found.');
+    const status = req.body?.status;
+    await run(() => {
+      if (status) return patientPortal.setBranchStatus(current.id, status);
+      return patientPortal.saveBranch(admin.branchInput(req.body || {}, current), current.id);
+    });
+    await patientPortal.flush();
+    res.json({ ok: true, item: await admin.getBranch(current.id) });
+  });
+
+  app.put('/api/admin/branches/:id/quotas/:treatmentId', ...adminOnly, async (req, res) => {
+    const branch = must(patientPortal.branch(req.params.id), 'Branch not found.');
+    must(
+      patientPortal.branchTreatments(branch.id).find((t) => t.id === req.params.treatmentId),
+      'Treatment not found.'
+    );
+    const target = Math.round(Number(req.body?.target));
+    if (!(target >= 0 && target <= 10000)) throw new ApiError(400, 'INVALID_INPUT', 'Enter a target from 0 to 10000.');
+    patientPortal.setQuota(branch.id, req.params.treatmentId, target);
+    await patientPortal.flush();
+    res.json({ ok: true, item: await admin.getBranch(branch.id) });
+  });
+
+  // Managers are Firebase accounts; they choose their own password from an emailed link.
+  app.get('/api/admin/managers', ...adminOnly, async (_req, res) => {
+    const items = (await admin.listStaff()).map((m) => ({
+      ...m,
+      branchName: patientPortal.branch(m.branchId)?.name || 'No branch',
+    }));
+    res.json({ ok: true, items });
+  });
+
+  const activeBranch = (id) => {
+    const branch = patientPortal.branch(id);
+    if (!branch || branch.status === 'inactive') throw new ApiError(400, 'INVALID_INPUT', 'Choose an active branch.');
+    return branch;
+  };
+
+  async function sendSetupLink(email, name, role = 'clinic manager') {
+    const link = await users.passwordSetupLink(email);
+    try {
+      await mailer.sendMail({
+        to: email,
+        subject: 'Set your Enfield Royal Clinics password',
+        text: `Hello ${name},
+
+A ${role} account was created for you. Choose your password here:
+${link}
+
+Enfield Royal Clinics`,
+      });
+      return true;
+    } catch (error) {
+      console.error(`[mail] setup link not sent: ${error.message}`);
+      return false;
+    }
+  }
+
+  app.post('/api/admin/managers', ...adminOnly, async (req, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const name = String(req.body?.name || '').trim().slice(0, 120);
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || name.length < 2) {
+      throw new ApiError(400, 'INVALID_INPUT', 'Enter the manager name and a valid email.');
+    }
+    const branch = activeBranch(req.body?.branchId);
+    const created = await run(() => users.createManager({ email, name, branchId: branch.id, region: branch.region }));
+    const emailed = await sendSetupLink(email, name);
+    res.status(201).json({ ok: true, item: { ...created, branchName: branch.name }, emailed });
+  });
+
+  const findManager = async (uid) => must((await admin.listStaff()).find((m) => m.uid === uid), 'Manager not found.');
+
+  /** A branch with open bookings must not be left without any manager. */
+  async function assertNotLastManager(manager) {
+    const others = (await admin.listStaff()).filter(
+      (m) => m.uid !== manager.uid && m.branchId === manager.branchId && !m.disabled
+    );
+    const open = patientPortal.openAppointments(manager.branchId).length;
+    if (!manager.disabled && !others.length && open) {
+      throw new ApiError(
+        400,
+        'LAST_MANAGER',
+        `This is the only manager of a branch with ${open} open appointment(s). Add another manager first.`
+      );
+    }
+  }
+
+  app.patch('/api/admin/managers/:uid', ...adminOnly, async (req, res) => {
+    const manager = await findManager(req.params.uid);
+    const { branchId, disabled } = req.body || {};
+    if (branchId && patientPortal.branchKey(branchId) !== manager.branchId) {
+      const branch = activeBranch(branchId);
+      await assertNotLastManager(manager);
+      await users.setManagerBranch(manager.uid, branch.id, branch.region);
+      patientPortal.rememberManager(manager.uid, branch.id);
+    }
+    if (disabled !== undefined) {
+      if (disabled) await assertNotLastManager(manager);
+      await users.setDisabled(manager.uid, Boolean(disabled));
+    }
+    await patientPortal.flush();
+    const next = await findManager(manager.uid);
+    res.json({ ok: true, item: { ...next, branchName: patientPortal.branch(next.branchId)?.name || 'No branch' } });
+  });
+
+  app.post('/api/admin/managers/:uid/password-link', ...adminOnly, async (req, res) => {
+    const manager = await findManager(req.params.uid);
+    res.json({ ok: true, emailed: await sendSetupLink(manager.email, manager.name) });
+  });
+
+  registerDoctorLogins(app, { adminOnly, store: patientPortal, users, sendSetupLink, ApiError });
+  registerAccountDeletion(app, {
+    requireUser,
+    requireRole,
+    store: patientPortal,
+    storage,
+    redis,
+    files,
+    notifications,
+    users,
+    notifyManagers,
+    notifyDoctor,
+    ApiError,
+  });
+
+  app.get('/api/admin/treatments', ...adminOnly, (_req, res) => {
+    res.json({ ok: true, ...admin.treatments() });
+  });
+
+  app.post('/api/admin/treatments', ...adminOnly, async (req, res) => {
+    const item = await run(() => patientPortal.saveBaseTreatment(admin.treatmentInput(req.body || {})));
+    await patientPortal.flush();
+    res.status(201).json({ ok: true, item });
+  });
+
+  app.patch('/api/admin/treatments/:id', ...adminOnly, async (req, res) => {
+    const current = must(admin.treatments().items.find((t) => t.id === req.params.id), 'Treatment not found.');
+    const item = await run(() =>
+      patientPortal.saveBaseTreatment(admin.treatmentInput(req.body || {}, current), current.id)
+    );
+    await patientPortal.flush();
     res.json({ ok: true, item });
   });
 
-  app.get('/api/clinic/branches', requireUser, requireRole('admin'), (_req, res) => {
-    res.json({ ok: true, ...clinic.listBranches() });
-  });
-
-  app.get('/api/clinic/branches/:id', requireUser, requireRole('admin'), (req, res) => {
-    const item = clinic.getBranch(req.params.id);
-    if (!item) throw new ApiError(404, 'NOT_FOUND', 'Branch not found.');
-    res.json({ ok: true, item });
-  });
-
-  app.get('/api/clinic/managers', requireUser, requireRole('admin'), (_req, res) => {
-    res.json({ ok: true, ...clinic.listManagers() });
-  });
-
-  app.get('/api/clinic/managers/:id', requireUser, requireRole('admin'), (req, res) => {
-    const item = clinic.getManager(req.params.id);
-    if (!item) throw new ApiError(404, 'NOT_FOUND', 'Clinic manager not found.');
-    res.json({ ok: true, item });
-  });
-
-  app.get('/api/clinic/doctors/:id', requireUser, requireRole('admin'), (req, res) => {
-    const item = clinic.getDoctor(req.params.id);
-    if (!item) throw new ApiError(404, 'NOT_FOUND', 'Doctor not found.');
-    res.json({ ok: true, item });
-  });
-
-  app.get('/api/clinic/appointment-requests/:id', requireUser, requireRole('admin'), (req, res) => {
-    const item = clinic.getAppointmentRequest(req.params.id);
-    if (!item) throw new ApiError(404, 'NOT_FOUND', 'Appointment request not found.');
+  app.delete('/api/admin/treatments/:id', ...adminOnly, async (req, res) => {
+    const item = must(patientPortal.retireBaseTreatment(req.params.id), 'Treatment not found.');
+    await patientPortal.flush();
     res.json({ ok: true, item });
   });
 
   // Clinic-manager domain. All data is scoped from the verified token claim;
   // the client cannot choose another clinic by passing a query parameter.
-  const manager = createManagerService({ store: patientPortal, clinic, contactFor: (...args) => patientContact(...args) });
+  const manager = createManagerService({ store: patientPortal, contactFor: (...args) => patientContact(...args) });
 
   /** Remember which accounts manage which clinic, so they can be notified. */
   function trackManager(req, _res, next) {
@@ -873,12 +1010,12 @@ function createApp({ redis, mailer, users, config }) {
   });
 
   app.get('/api/manager/alerts', requireUser, requireManager, (req, res) => {
-    const data = clinic.listManagerAlerts(patientPortal.branchKey(req.user.branchId));
+    const data = staff.listManagerAlerts(patientPortal.branchKey(req.user.branchId));
     res.json({ ok: true, ...data });
   });
 
   app.get('/api/manager/alerts/:id', requireUser, requireManager, (req, res) => {
-    const item = clinic.getManagerAlert(req.user.branchId, req.params.id);
+    const item = staff.getManagerAlert(req.user.branchId, req.params.id);
     if (!item) throw new ApiError(404, 'NOT_FOUND', 'Alert not found.');
     res.json({ ok: true, item });
   });
@@ -901,29 +1038,22 @@ function createApp({ redis, mailer, users, config }) {
 
   async function notifyClinicManagers(branchId, { title, body, meta = {} }) {
     const uids = new Set(patientPortal.managerUidsFor(branchId));
-    // Known demo managers of this clinic who have not opened the app yet.
-    if (typeof users.findByEmail === 'function') {
-      for (const entry of DEMO_MANAGERS.filter((m) => m.branchId === branchId)) {
-        const account = await users.findByEmail(entry.email).catch(() => null);
-        if (account?.uid) uids.add(account.uid);
-      }
-    }
     await Promise.all(
       [...uids].map((uid) => publishScheduleNotify({ uid, title, body, meta: { open: 'ManagerAlerts', ...meta } }))
     );
   }
 
   app.patch('/api/manager/alerts/:id', requireUser, requireManager, async (req, res) => {
-    const existing = clinic.getManagerAlert(req.user.branchId, req.params.id);
+    const existing = staff.getManagerAlert(req.user.branchId, req.params.id);
     if (existing && existing.targetBranchId !== patientPortal.branchKey(req.user.branchId)) {
       throw new ApiError(404, 'NOT_FOUND', 'Alert not found.');
     }
-    const item = clinic.updateManagerAlert(req.user.branchId, req.params.id, req.body || {});
+    const item = staff.updateManagerAlert(req.user.branchId, req.params.id, req.body || {});
     if (!item) throw new ApiError(404, 'NOT_FOUND', 'Alert not found.');
 
     // A manager decision changes what patients can book, so save it.
     if (item.type === 'doctor_schedule' && item.scheduleRequestId) {
-      const decided = clinic.getDoctorScheduleRequest(item.scheduleRequestId);
+      const decided = staff.getDoctorScheduleRequest(item.scheduleRequestId);
       if (decided) {
         patientPortal.saveScheduleRequest(decided);
         await patientPortal.flush();
@@ -975,7 +1105,7 @@ function createApp({ redis, mailer, users, config }) {
         throw new ApiError(400, 'INVALID_LEAVE', 'Choose the first and last day of your leave.');
       }
     }
-    const created = clinic.createDoctorScheduleRequest({
+    const created = staff.createDoctorScheduleRequest({
       mode: body.mode,
       doctorUid: req.user.uid,
       doctorId: req.doctor.id,
@@ -1019,12 +1149,12 @@ function createApp({ redis, mailer, users, config }) {
   });
 
   app.get('/api/doctor/schedule-requests', requireUser, requireRole('doctor'), (req, res) => {
-    const items = clinic.listDoctorScheduleRequests({ doctorUid: req.user.uid });
+    const items = staff.listDoctorScheduleRequests({ doctorUid: req.user.uid });
     res.json({ ok: true, items });
   });
 
   app.get('/api/doctor/schedule-requests/:id', requireUser, requireRole('doctor'), (req, res) => {
-    const item = clinic.getDoctorScheduleRequest(req.params.id);
+    const item = staff.getDoctorScheduleRequest(req.params.id);
     if (!item || (item.doctorUid && item.doctorUid !== req.user.uid)) {
       throw new ApiError(404, 'NOT_FOUND', 'Schedule request not found.');
     }
@@ -1156,6 +1286,11 @@ function createApp({ redis, mailer, users, config }) {
         .status(error.status)
         .json({ ok: false, error: error.code, message: error.message, ...(error.extra || {}) });
     }
+    // The change did not reach the database: say so instead of reporting success.
+    if (error?.code === 'SAVE_FAILED' || error?.code === 'SLOT_UNAVAILABLE') {
+      const status = error.code === 'SAVE_FAILED' ? 503 : 409;
+      return res.status(status).json({ ok: false, error: error.code, message: error.message });
+    }
     if (error?.type === 'entity.parse.failed') {
       return res.status(400).json({ ok: false, error: 'BAD_JSON', message: 'Invalid request body.' });
     }
@@ -1165,6 +1300,8 @@ function createApp({ redis, mailer, users, config }) {
       .json({ ok: false, error: 'SERVER_ERROR', message: 'Something went wrong. Please try again.' });
   });
 
+  // The server waits for this before accepting requests.
+  app.locals.ready = ready;
   return app;
 }
 

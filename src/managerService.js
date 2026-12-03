@@ -4,24 +4,10 @@
  * shapes match what the manager screens already read.
  */
 
-const DEPARTMENTS = [
-  'Plastic Surgery',
-  'Cosmetic Injectables',
-  'Laser Treatments',
-  'Skincare',
-  'Dermatologists',
-  'Hair Transplant',
-  'Dental Treatments',
-  'Weight Loss',
-  'Gynecology',
-  'Regenerative',
-  'Physiotherapist',
-  'Home Healthcare',
-  'Intimate Surgery',
-];
-
 const DAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
 const DAY_LABELS = { monday: 'Monday', tuesday: 'Tuesday', wednesday: 'Wednesday', thursday: 'Thursday', friday: 'Friday', saturday: 'Saturday', sunday: 'Sunday' };
+
+const { DEPARTMENTS } = require('./departments');
 
 function todayKey() {
   const now = new Date();
@@ -30,9 +16,9 @@ function todayKey() {
 
 const pad = (value) => String(value).padStart(2, '0');
 
-function createManagerService({ store, clinic, contactFor }) {
+function createManagerService({ store, contactFor }) {
   function branchInfo(branchId) {
-    const branch = clinic.getBranch(branchId);
+    const branch = store.branch(branchId);
     if (!branch) return null;
     const { id, name, city, region, address, status } = branch;
     return { id, name, city, region, address, status };
@@ -346,19 +332,29 @@ function createManagerService({ store, clinic, contactFor }) {
       if (a.status === 'canceled' || !a.date.startsWith(period)) continue;
       sessions.set(a.treatment, (sessions.get(a.treatment) || 0) + 1);
     }
-    // No quotas exist until an admin sets them, so none are invented here.
-    const treatments = [...sessions]
-      .sort((a, b) => b[1] - a[1])
-      .map(([name, count]) => ({
-        id: name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-        name,
-        period,
-        sessions: count,
-        quota: null,
-        progress: 0,
-        remaining: null,
-        quotaConfigured: false,
-      }));
+    const names = new Map(store.branchTreatments(branchId).map((t) => [t.id, t.name]));
+    const targets = new Map(
+      store
+        .quotas()
+        .filter((q) => q.branchId === store.branchKey(branchId) && names.has(q.treatmentId))
+        .map((q) => [names.get(q.treatmentId), q.target])
+    );
+    const treatments = [...new Set([...targets.keys(), ...sessions.keys()])]
+      .map((name) => {
+        const count = sessions.get(name) || 0;
+        const quota = targets.get(name) || null;
+        return {
+          id: name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+          name,
+          period,
+          sessions: count,
+          quota,
+          progress: quota ? Math.min(1, count / quota) : 0,
+          remaining: quota ? Math.max(0, quota - count) : null,
+          quotaConfigured: Boolean(quota),
+        };
+      })
+      .sort((a, b) => b.sessions - a.sessions);
     return {
       clinic: branch,
       stats: stats(all),

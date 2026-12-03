@@ -1,6 +1,8 @@
 const config = require('./config');
 const { createApp } = require('./app');
 const { createRedis } = require('./redis');
+const { createStorage } = require('./storage');
+const { createFileStore } = require('./storage/fileStore');
 const { createMailer } = require('./mailer');
 const { createFirebaseUsers } = require('./users');
 
@@ -39,8 +41,13 @@ async function main() {
   }
 
   let app;
+  let storage;
   try {
-    app = createApp({ redis, mailer, users, config });
+    storage = await createStorage({ config, redis });
+    const files = await createFileStore({ config, redis });
+    app = createApp({ redis, mailer, users, config, storage, files });
+    await app.locals.ready;
+    console.log(`[storage] records are in ${storage.kind}, files in ${files.kind}`);
   } catch (error) {
     fail(error.message);
   }
@@ -51,7 +58,7 @@ async function main() {
 
   const shutdown = () => {
     server.close(() => {
-      redis.quit().finally(() => process.exit(0));
+      Promise.allSettled([redis.quit(), storage.close?.()]).finally(() => process.exit(0));
     });
   };
   process.on('SIGINT', shutdown);

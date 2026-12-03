@@ -12,7 +12,9 @@
     "dev": "node --watch src/server.js",
     "test": "node --test test/*.test.js",
     "set-role": "node scripts/set-user-role.js",
-    "seed:managers": "node scripts/seed-clinic-managers.js"
+    "migrate:postgres": "node scripts/migrate-to-postgres.js",
+    "migrate:files": "node scripts/migrate-files.js",
+    "create-staff": "node scripts/create-staff-account.js"
   },
   "dependencies": {
     "cors": "^2.8.6",
@@ -20,9 +22,11 @@
     "express": "^5.3.0",
     "firebase-admin": "^13.10.0",
     "ioredis": "^5.11.1",
-    "nodemailer": "^7.0.13"
+    "nodemailer": "^7.0.13",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
+    "embedded-postgres": "^19.0.0-beta.20",
     "ioredis-mock": "^8.13.1"
   }
 }

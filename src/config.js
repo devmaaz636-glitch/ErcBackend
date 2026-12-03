@@ -21,6 +21,8 @@ const config = {
     .filter(Boolean),
 
   redisUrl: process.env.REDIS_URL || '',
+  // PostgreSQL for records. Leave empty to keep using Redis.
+  databaseUrl: process.env.DATABASE_URL || '',
   otpSecret: process.env.OTP_SECRET || '',
 
   reset: {
@@ -47,6 +49,8 @@ const config = {
     serviceAccountPath:
       process.env.FIREBASE_SERVICE_ACCOUNT_PATH || process.env.GOOGLE_APPLICATION_CREDENTIALS || '',
     serviceAccountJson: process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '',
+    // Firebase Storage for pictures and documents. Leave empty to keep using Redis.
+    storageBucket: process.env.FIREBASE_STORAGE_BUCKET || '',
   },
 };
 

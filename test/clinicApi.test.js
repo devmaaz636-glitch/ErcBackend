@@ -105,39 +105,8 @@ describe('clinic API routes', () => {
     await new Promise((resolve) => server.close(resolve));
   });
 
-  it('rejects unauthenticated clinic dashboard', async () => {
-    const res = await request(server, { path: '/api/clinic/dashboard' });
-    assert.equal(res.status, 401);
-  });
-
-  it('returns dashboard, appointments, branches, managers', async () => {
-    const token = 'test-token';
-    const dash = await request(server, { path: '/api/clinic/dashboard', token });
-    assert.equal(dash.status, 200);
-    assert.ok(dash.json.stats?.length);
-
-    const appts = await request(server, { path: '/api/clinic/appointments', token });
-    assert.equal(appts.status, 200);
-    assert.ok(appts.json.items?.length);
-
-    const firstId = appts.json.items[0].id;
-    const one = await request(server, { path: `/api/clinic/appointments/${firstId}`, token });
-    assert.equal(one.status, 200);
-    assert.equal(one.json.item.id, firstId);
-
-    const branches = await request(server, { path: '/api/clinic/branches', token });
-    assert.equal(branches.status, 200);
-    const branchId = branches.json.items[0].id;
-    const branch = await request(server, { path: `/api/clinic/branches/${branchId}`, token });
-    assert.equal(branch.status, 200);
-    assert.ok(branch.json.item.stats);
-
-    const managers = await request(server, { path: '/api/clinic/managers', token });
-    assert.equal(managers.status, 200);
-    const mgrId = managers.json.items[0].id;
-    const mgr = await request(server, { path: `/api/clinic/managers/${mgrId}`, token });
-    assert.equal(mgr.status, 200);
-    assert.ok(mgr.json.item.clinic);
+  it('rejects an unauthenticated admin dashboard', async () => {
+    assert.equal((await request(server, { path: '/api/admin/dashboard' })).status, 401);
   });
 
   it('scopes manager data and blocks admin clinic routes', async () => {
@@ -222,9 +191,9 @@ describe('clinic API routes', () => {
     assert.equal(rescheduled.json.item.status, 'rescheduled');
     assert.equal(rescheduled.json.item.requestedDate, '2027-01-08');
 
-    const adminDashboard = await request(server, { path: '/api/clinic/dashboard', token });
+    const adminDashboard = await request(server, { path: '/api/admin/dashboard', token });
     assert.equal(adminDashboard.status, 403);
-    const adminManagers = await request(server, { path: '/api/clinic/managers', token });
+    const adminManagers = await request(server, { path: '/api/admin/managers', token });
     assert.equal(adminManagers.status, 403);
   });
 

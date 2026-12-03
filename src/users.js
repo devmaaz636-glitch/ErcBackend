@@ -2,7 +2,6 @@ const fs = require('fs');
 const path = require('path');
 const { initializeApp, cert, getApps } = require('firebase-admin/app');
 const { getAuth } = require('firebase-admin/auth');
-const { findDemoManager, demoPasswordFor } = require('./demoManagers');
 
 function loadServiceAccount({ serviceAccountPath, serviceAccountJson }) {
   if (serviceAccountJson) {
@@ -63,7 +62,10 @@ function createFirebaseUsers(firebaseConfig) {
       return user.disabled ? null : user.email || null;
     },
     async verifyIdToken(idToken) {
-      const decoded = await auth.verifyIdToken(idToken);
+      let decoded = await auth.verifyIdToken(idToken);
+      // Staff access must end as soon as an admin disables or moves the account.
+      const staffRole = normalizeRole(decoded.role);
+      if (staffRole && staffRole !== 'patient') decoded = await auth.verifyIdToken(idToken, true);
       const email = String(decoded.email || '').trim().toLowerCase();
       let role = normalizeRole(decoded.role || decoded['https://enfieldroyalclinic.com/role']);
       let branchId = decoded.branchId || decoded.clinicId || null;
@@ -88,8 +90,82 @@ function createFirebaseUsers(firebaseConfig) {
         region,
         name,
         doctorId: decoded.doctorId || null,
+        // When the person last typed their password (seconds).
+        authTime: decoded.auth_time || 0,
       };
     },
+    /** Accounts holding a staff role, for the admin's directory. */
+    async listStaff(role) {
+      const found = [];
+      let pageToken;
+      do {
+        const page = await auth.listUsers(1000, pageToken);
+        for (const user of page.users) {
+          if (normalizeRole(user.customClaims?.role) !== role) continue;
+          found.push({
+            uid: user.uid,
+            name: user.displayName || user.email,
+            email: user.email,
+            branchId: user.customClaims?.branchId || user.customClaims?.clinicId || null,
+            disabled: Boolean(user.disabled),
+            doctorId: user.customClaims?.doctorId || null,
+            lastSignIn: user.metadata?.lastSignInTime || null,
+          });
+        }
+        pageToken = page.pageToken;
+      } while (pageToken);
+      return found.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    },
+    /** A new account only: existing people are never silently given staff access. */
+    async createStaff({ email, name, claims }) {
+      try {
+        await auth.getUserByEmail(email);
+        const error = new Error('An account with this email already exists.');
+        error.code = 'EMAIL_EXISTS';
+        throw error;
+      } catch (error) {
+        if (error.code !== 'auth/user-not-found') throw error;
+      }
+      const user = await auth.createUser({ email, displayName: name });
+      await auth.setCustomUserClaims(user.uid, claims);
+      return { uid: user.uid, name, email, branchId: claims.branchId, disabled: false, lastSignIn: null };
+    },
+    createManager({ email, name, branchId, region }) {
+      return this.createStaff({ email, name, claims: { role: 'clinic_manager', branchId, clinicId: branchId, region } });
+    },
+    createDoctor({ email, name, doctorId, branchId, region }) {
+      return this.createStaff({
+        email,
+        name,
+        claims: { role: 'doctor', doctorId, branchId, clinicId: branchId, region },
+      });
+    },
+    async deleteUser(uid) {
+      // The app also keeps a copy of the profile in Firestore: users/{uid}.
+      try {
+        const { getFirestore } = require('firebase-admin/firestore');
+        await getFirestore(app).collection('users').doc(uid).delete();
+      } catch (error) {
+        // A project without Firestore has no copy to remove.
+        const absent = error?.code === 5 || /SERVICE_DISABLED|has not been used/.test(String(error?.message));
+        if (!absent) throw error;
+      }
+      try {
+        await auth.deleteUser(uid);
+      } catch (error) {
+        if (error?.code !== 'auth/user-not-found') throw error;
+      }
+    },
+    async setManagerBranch(uid, branchId, region) {
+      const record = await auth.getUser(uid);
+      await auth.setCustomUserClaims(uid, { ...(record.customClaims || {}), branchId, clinicId: branchId, region });
+      await auth.revokeRefreshTokens(uid);
+    },
+    async setDisabled(uid, disabled) {
+      await auth.updateUser(uid, { disabled });
+      if (disabled) await auth.revokeRefreshTokens(uid);
+    },
+    passwordSetupLink: (email) => auth.generatePasswordResetLink(email),
     /**
      * Called after a first-time Google sign-in. Accounts that already have a
      * role (staff or patient) keep it untouched; a brand-new account becomes a
@@ -100,7 +176,7 @@ function createFirebaseUsers(firebaseConfig) {
       const existing = normalizeRole(record.customClaims?.role);
       if (existing) return { role: existing, created: false };
       const email = String(record.email || '').trim().toLowerCase();
-      if (email === 'ercdoctor@gmail.com' || findDemoManager(email)) {
+      if (email === 'ercdoctor@gmail.com') {
         const error = new Error('This email is registered for staff access.');
         error.code = 'EMAIL_STAFF';
         throw error;
@@ -174,69 +250,7 @@ function createFirebaseUsers(firebaseConfig) {
         role: 'patient',
       };
     },
-    /**
-     * Guarantees a demo clinic-manager can sign in with their known password.
-     * Upserts Auth user, claims, password, then returns a custom token.
-     */
-    async ensureDemoManagerLogin(email, password) {
-      const manager = findDemoManager(email);
-      if (!manager) {
-        const error = new Error('Not a demo clinic manager account.');
-        error.code = 'DEMO_UNKNOWN';
-        throw error;
-      }
-      const expectedPassword = demoPasswordFor(manager);
-      if (String(password || '') !== expectedPassword) {
-        const error = new Error('Email or password is incorrect.');
-        error.code = 'DEMO_BAD_PASSWORD';
-        throw error;
-      }
 
-      let user;
-      try {
-        user = await auth.getUserByEmail(manager.email);
-        await auth.updateUser(user.uid, {
-          displayName: manager.name,
-          password: expectedPassword,
-          disabled: false,
-          emailVerified: true,
-        });
-      } catch (error) {
-        if (error?.code !== 'auth/user-not-found') throw error;
-        user = await auth.createUser({
-          email: manager.email,
-          password: expectedPassword,
-          displayName: manager.name,
-          emailVerified: true,
-          disabled: false,
-        });
-      }
-
-      const existingClaims = user.customClaims || {};
-      await auth.setCustomUserClaims(user.uid, {
-        ...existingClaims,
-        role: 'clinic_manager',
-        branchId: manager.branchId,
-        clinicId: manager.branchId,
-        region: manager.region,
-      });
-
-      const customToken = await auth.createCustomToken(user.uid, {
-        role: 'clinic_manager',
-        branchId: manager.branchId,
-        clinicId: manager.branchId,
-        region: manager.region,
-      });
-
-      return {
-        customToken,
-        email: manager.email,
-        name: manager.name,
-        branchId: manager.branchId,
-        region: manager.region,
-        role: 'clinic_manager',
-      };
-    },
   };
 }
 

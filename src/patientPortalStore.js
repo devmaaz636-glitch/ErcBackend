@@ -12,6 +12,7 @@
  */
 
 const CLINICS = require('./patientClinicsSeed.json');
+const { createRedisStorage } = require('./storage/redisStorage');
 
 const TREATMENTS = [
   {
@@ -142,7 +143,6 @@ const categoryIdFor = (department) =>
 
 const ACTIVE_STATUSES = ['pending', 'upcoming'];
 const WEEKDAY_KEYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
-const SNAPSHOT_KEY = 'patient-portal:v1';
 
 function isoDate(value) {
   const next = String(value || '').trim();
@@ -197,7 +197,7 @@ function bookingError(code, message) {
   return error;
 }
 
-function createPatientPortalStore({ redis } = {}) {
+function createPatientPortalStore({ redis, storage = createRedisStorage(redis) } = {}) {
   const appointmentsByPatient = new Map();
   const documentsByPatient = new Map();
   const medicalByPatient = new Map();
@@ -208,6 +208,15 @@ function createPatientPortalStore({ redis } = {}) {
   let customTreatments = [];
   let treatmentOverrides = {}; // { branchId: { treatmentId: patch } }
   let removedTreatments = {}; // { branchId: [treatmentId] }
+  // Seeded from the real clinic list, then owned by the admin.
+  let branches = CLINICS.map((clinic) => ({
+    ...clinic,
+    id: branchKey(clinic.branchId),
+    clinicId: clinic.id,
+    status: 'active',
+  }));
+  let baseTreatments = TREATMENTS.map((item) => ({ ...item, status: 'active' }));
+  let quotas = []; // { id, branchId, treatmentId, target }
   const managerUids = new Map(); // uid -> branchId
 
   function appointments(uid) {
@@ -220,70 +229,85 @@ function createPatientPortalStore({ redis } = {}) {
     return documentsByPatient.get(uid);
   }
 
-  // ── Persistence (write-through snapshot) ───────────────────────────────────
+  // ── Persistence (write-through) ────────────────────────────────────────────
   let writeChain = Promise.resolve();
 
-  function snapshot() {
-    return JSON.stringify({
-      appointments: Object.fromEntries(appointmentsByPatient),
-      documents: Object.fromEntries(documentsByPatient),
-      medical: Object.fromEntries(medicalByPatient),
-      doctorUids: Object.fromEntries(doctorUids),
-      scheduleRequests,
-      doctors,
-      customTreatments,
-      treatmentOverrides,
-      removedTreatments,
-      managerUids: Object.fromEntries(managerUids),
-    });
+  const snapshot = () =>
+    JSON.parse(
+      JSON.stringify({
+        appointments: Object.fromEntries(appointmentsByPatient),
+        documents: Object.fromEntries(documentsByPatient),
+        medical: Object.fromEntries(medicalByPatient),
+        doctorUids: Object.fromEntries(doctorUids),
+        scheduleRequests,
+        doctors,
+        customTreatments,
+        treatmentOverrides,
+        removedTreatments,
+        branches,
+        baseTreatments,
+        quotas,
+        managerUids: Object.fromEntries(managerUids),
+      })
+    );
+
+  function apply(data) {
+    const fill = (map, source) => {
+      map.clear();
+      for (const [key, value] of Object.entries(source || {})) map.set(key, value);
+    };
+    fill(appointmentsByPatient, data.appointments);
+    fill(documentsByPatient, data.documents);
+    fill(medicalByPatient, data.medical);
+    fill(doctorUids, data.doctorUids);
+    fill(managerUids, data.managerUids);
+    scheduleRequests = Array.isArray(data.scheduleRequests) ? data.scheduleRequests : [];
+    if (Array.isArray(data.doctors) && data.doctors.length) doctors = data.doctors;
+    customTreatments = data.customTreatments || [];
+    treatmentOverrides = data.treatmentOverrides || {};
+    removedTreatments = data.removedTreatments || {};
+    if (Array.isArray(data.branches) && data.branches.length) branches = data.branches;
+    if (Array.isArray(data.baseTreatments) && data.baseTreatments.length) baseTreatments = data.baseTreatments;
+    quotas = Array.isArray(data.quotas) ? data.quotas : [];
   }
 
+  /**
+   * Save the current state. A failure is never swallowed: memory is reloaded to
+   * match what is really stored, and `flush()` rejects so the caller is told.
+   */
   function persist() {
-    if (!redis || typeof redis.set !== 'function') return writeChain;
-    const body = snapshot();
+    const state = snapshot();
     writeChain = writeChain
-      .then(() => redis.set(SNAPSHOT_KEY, body))
-      .catch((error) => {
-        console.error(`[patient-portal] could not persist: ${error.message}`);
+      .catch(() => {})
+      .then(() => storage.save(state))
+      .catch(async (error) => {
+        console.error(`[storage] could not save: ${error.message}`);
+        const stored = await storage.load().catch(() => null);
+        if (stored) apply(stored);
+        if (error.code === '23505') {
+          throw bookingError('SLOT_UNAVAILABLE', 'This time was just taken. Please choose another slot.');
+        }
+        throw bookingError('SAVE_FAILED', 'Your change could not be saved. Please try again.');
       });
+    writeChain.catch(() => {});
     return writeChain;
   }
 
+  // A failed load must stop the server: starting empty would overwrite real data.
   const ready = (async () => {
-    if (!redis || typeof redis.get !== 'function') return;
-    try {
-      const raw = await redis.get(SNAPSHOT_KEY);
-      if (!raw) return;
-      const data = JSON.parse(raw);
-      for (const [uid, list] of Object.entries(data.appointments || {})) {
-        appointmentsByPatient.set(uid, Array.isArray(list) ? list : []);
-      }
-      for (const [uid, list] of Object.entries(data.documents || {})) {
-        documentsByPatient.set(uid, Array.isArray(list) ? list : []);
-      }
-      for (const [uid, record] of Object.entries(data.medical || {})) {
-        medicalByPatient.set(uid, record);
-      }
-      for (const [doctorId, uid] of Object.entries(data.doctorUids || {})) {
-        doctorUids.set(doctorId, uid);
-      }
-      scheduleRequests = Array.isArray(data.scheduleRequests) ? data.scheduleRequests : [];
-      if (Array.isArray(data.doctors) && data.doctors.length) doctors = data.doctors;
-      customTreatments = data.customTreatments || [];
-      treatmentOverrides = data.treatmentOverrides || {};
-      removedTreatments = data.removedTreatments || {};
-      for (const [uid, branchId] of Object.entries(data.managerUids || {})) managerUids.set(uid, branchId);
-    } catch (error) {
-      console.error(`[patient-portal] could not load saved data: ${error.message}`);
-    }
+    const data = await storage.load();
+    if (data) apply(data);
   })();
+  ready.catch((error) => console.error(`[storage] could not load saved data: ${error.message}`));
 
   // ── Branch catalog ───
   function treatmentsFor(branchId) {
     const key = branchKey(branchId);
     const overrides = treatmentOverrides[key] || {};
     const removed = new Set(removedTreatments[key] || []);
-    const shared = TREATMENTS.map((item) => ({ ...item, ...(overrides[item.id] || {}) }));
+    const shared = baseTreatments
+      .filter((item) => item.status !== 'retired')
+      .map((item) => ({ ...item, ...(overrides[item.id] || {}) }));
     const custom = customTreatments.filter((item) => !key || item.branchId === key);
     return [...custom, ...shared]
       .filter((item) => !removed.has(item.id))
@@ -291,12 +315,17 @@ function createPatientPortalStore({ redis } = {}) {
   }
 
   const anyTreatment = (id) =>
-    customTreatments.find((item) => item.id === id) || TREATMENTS.find((item) => item.id === id) || null;
+    customTreatments.find((item) => item.id === id) || baseTreatments.find((item) => item.id === id) || null;
+
+  const branchById = (id) => branches.find((item) => item.id === branchKey(id)) || null;
 
   const activeDoctors = (branchId) =>
     doctors.filter(
       (item) => item.status !== 'inactive' && (!branchId || item.branchId === branchKey(branchId))
     );
+
+  const bookableDoctors = (branchId) =>
+    activeDoctors(branchId).filter((item) => branchById(item.branchId)?.status !== 'inactive');
 
   const doctorById = (id) => doctors.find((item) => item.id === id) || null;
 
@@ -323,6 +352,7 @@ function createPatientPortalStore({ redis } = {}) {
   function availableSlots(doctorId, date) {
     const doctor = doctorById(doctorId);
     if (!doctor || doctor.status === 'inactive' || !isoDate(date) || isPastDate(date)) return [];
+    if (branchById(doctor.branchId)?.status === 'inactive') return [];
     const weekday = new Date(`${date}T00:00:00`).getDay();
     if (onLeave(doctorId, date)) return [];
     const hours = approvedHours(doctorId);
@@ -389,7 +419,7 @@ function createPatientPortalStore({ redis } = {}) {
 
   function publicDoctor(doctor) {
     // Login email and private contact details never go to patients.
-    const { email, contact, weeklySchedule, ...rest } = doctor;
+    const { email, contact, weeklySchedule, loginDisabled, ...rest } = doctor;
     const hours = approvedHours(doctor.id);
     return {
       ...rest,
@@ -701,13 +731,92 @@ function createPatientPortalStore({ redis } = {}) {
       const treatments = treatmentsFor(branchId);
       return {
         treatments,
-        doctors: activeDoctors(branchId).map(publicDoctor),
+        doctors: bookableDoctors(branchId).map(publicDoctor),
         categories: categoriesFor(treatments),
         banners: BANNERS,
-        clinics: CLINICS,
+        // The booking screens match on the clinic's own ids.
+        clinics: branches.filter((b) => b.status !== 'inactive').map((b) => ({ ...b, id: b.clinicId || b.id, branchId: b.branchId || b.id })),
         regions: REGIONS,
         popular: popularTreatments(branchId),
       };
+    },
+
+    // ── Branches, base treatments and quotas (admin) ──
+    branches: () => branches.slice(),
+    branch: branchById,
+    saveBranch(input, id) {
+      let branch = id ? branchById(id) : null;
+      if (id && !branch) return null;
+      const clash = branches.some(
+        (item) => item !== branch && item.name.toLowerCase() === input.name.toLowerCase()
+      );
+      if (clash) throw bookingError('NAME_IN_USE', 'Another branch already has this name.');
+      if (!branch) {
+        const newId = `br-${input.city.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Math.random().toString(36).slice(2, 6)}`;
+        branch = { id: newId, clinicId: newId, branchId: newId, status: 'active', aliases: [], tagline: '' };
+        branches.push(branch);
+      }
+      Object.assign(branch, input);
+      persist();
+      return branch;
+    },
+    openAppointments(branchId) {
+      const today = todayKey();
+      return this.branchAppointments(branchId).filter((a) => ACTIVE_STATUSES.includes(a.status) && a.date >= today);
+    },
+    setBranchStatus(id, status) {
+      const branch = branchById(id);
+      if (!branch) return null;
+      if (status === 'inactive') {
+        const open = this.openAppointments(branch.id);
+        if (open.length) {
+          throw bookingError(
+            'BRANCH_HAS_APPOINTMENTS',
+            `${branch.name} still has ${open.length} open appointment(s). They must be completed, moved or cancelled first.`
+          );
+        }
+      }
+      branch.status = status === 'inactive' ? 'inactive' : 'active';
+      persist();
+      return branch;
+    },
+    allAppointments() {
+      return [...appointmentsByPatient.values()]
+        .flat()
+        .map((item) => ({ ...item, branchId: appointmentBranch(item) }))
+        .sort((a, b) => sortKey(a).localeCompare(sortKey(b)));
+    },
+    allDoctors: () => activeDoctors(),
+    baseTreatments: () => baseTreatments.slice(),
+    saveBaseTreatment(input, id) {
+      let item = id ? baseTreatments.find((entry) => entry.id === id) : null;
+      if (id && !item) return null;
+      const clash = baseTreatments.some(
+        (entry) => entry !== item && entry.status !== 'retired' && entry.name.toLowerCase() === input.name.toLowerCase()
+      );
+      if (clash) throw bookingError('NAME_IN_USE', 'Another treatment already has this name.');
+      if (!item) {
+        item = { id: `tx-base-${Date.now().toString(36)}`, status: 'active', createdAt: new Date().toISOString() };
+        baseTreatments.push(item);
+      }
+      // Existing bookings keep the price they were made at.
+      Object.assign(item, input, { category: categoryIdFor(input.department) });
+      persist();
+      return item;
+    },
+    retireBaseTreatment(id) {
+      const item = baseTreatments.find((entry) => entry.id === id);
+      if (!item) return null;
+      item.status = 'retired';
+      persist();
+      return item;
+    },
+    quotas: () => quotas.slice(),
+    setQuota(branchId, treatmentId, target) {
+      const id = `${branchKey(branchId)}|${treatmentId}`;
+      quotas = quotas.filter((item) => item.id !== id);
+      if (target > 0) quotas.push({ id, branchId: branchKey(branchId), treatmentId, target });
+      persist();
     },
 
     // ── Clinic manager ──
@@ -721,7 +830,52 @@ function createPatientPortalStore({ redis } = {}) {
     managerUidsFor: (branchId) =>
       [...managerUids.entries()].filter(([, branch]) => branch === branchKey(branchId)).map(([uid]) => uid),
     /** A doctor who has never signed in cannot confirm, so the manager may. */
-    doctorHasLogin: (doctorId) => doctorUids.has(doctorId) || doctorById(doctorId)?.email === 'ercdoctor@gmail.com',
+    doctorHasLogin: (doctorId) => {
+      const doctor = doctorById(doctorId);
+      if (doctor?.loginDisabled) return false;
+      return doctorUids.has(doctorId) || doctor?.email === 'ercdoctor@gmail.com';
+    },
+    /** Link or switch off a doctor's sign-in account. */
+    setDoctorLogin(doctorId, { email, disabled }) {
+      const doctor = doctorById(doctorId);
+      if (!doctor) return null;
+      if (email) doctor.email = email;
+      if (disabled) {
+        doctor.loginDisabled = true;
+        doctorUids.delete(doctorId);
+      } else {
+        delete doctor.loginDisabled;
+      }
+      persist();
+      return doctor;
+    },
+    /**
+     * Forget a patient. Open bookings are cancelled; all appointments are kept
+     * under a random id with nothing that identifies the person.
+     */
+    erasePatient(uid) {
+      const alias = `deleted-${require('node:crypto').randomUUID()}`;
+      const now = new Date().toISOString();
+      const today = todayKey();
+      const cancelled = [];
+      const kept = (appointmentsByPatient.get(uid) || []).map((item) => {
+        const { notes, visitNotes, cancelReason, rescheduleReason, ...rest } = item;
+        const next = { ...rest, patientUid: alias, patientName: 'Deleted patient', updatedAt: now };
+        if (ACTIVE_STATUSES.includes(next.status)) {
+          if (next.date >= today) cancelled.push({ ...next });
+          next.status = 'canceled';
+          next.cancelReason = 'Patient account deleted';
+        }
+        return next;
+      });
+      const documentIds = (documentsByPatient.get(uid) || []).map((doc) => doc.id);
+      appointmentsByPatient.delete(uid);
+      if (kept.length) appointmentsByPatient.set(alias, kept);
+      documentsByPatient.delete(uid);
+      medicalByPatient.delete(uid);
+      persist();
+      return { cancelled, documentIds };
+    },
     branchDoctors: (branchId) => activeDoctors(branchId),
     doctorRecord: doctorById,
     saveDoctor(branchId, input, id) {
@@ -772,7 +926,7 @@ function createPatientPortalStore({ redis } = {}) {
     saveTreatment(branchId, input, id) {
       const key = branchKey(branchId);
       if (!id) {
-        const created = { id: `tx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, branchId: key, ...input };
+        const created = { id: `tx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, branchId: key, createdAt: new Date().toISOString(), ...input };
         customTreatments.unshift(created);
         persist();
         return created.id;
@@ -868,7 +1022,7 @@ function createPatientPortalStore({ redis } = {}) {
       return { doc, replaced };
     },
     createAppointment(uid, profile, input = {}) {
-      const doctor = activeDoctors().find((item) => item.id === input.doctorId);
+      const doctor = bookableDoctors().find((item) => item.id === input.doctorId);
       const treatment = doctor ? treatmentsFor(doctor.branchId).find((item) => item.id === input.treatmentId) : null;
       if (doctor && input.branchId && branchKey(input.branchId) !== doctor.branchId) {
         throw bookingError('INVALID_BOOKING', 'This doctor does not work at your selected clinic.');

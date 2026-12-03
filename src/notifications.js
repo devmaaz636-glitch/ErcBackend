@@ -325,7 +325,13 @@ function createNotifications({ redis, mailer, resolveUserEmail }) {
     };
   }
 
+  /** Remove everything stored about an account that is being deleted. */
+  async function eraseUser(uid) {
+    await redis.del(prefsKey(uid), feedKey(uid), devicesKey(uid));
+  }
+
   return {
+    eraseUser,
     defaults: DEFAULT_PREFERENCES,
     getPreferences,
     savePreferences,
