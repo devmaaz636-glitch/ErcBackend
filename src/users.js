@@ -41,6 +41,8 @@ function normalizeRole(value) {
 function createFirebaseUsers(firebaseConfig) {
   const app = getApps()[0] || initializeApp({ credential: cert(loadServiceAccount(firebaseConfig)) });
   const auth = getAuth(app);
+  const PATIENT_RECHECK_MS = 60 * 1000;
+  const patientChecked = new Map(); // uid -> when the account was last confirmed
 
   return {
     async findByEmail(email) {
@@ -65,7 +67,19 @@ function createFirebaseUsers(firebaseConfig) {
       let decoded = await auth.verifyIdToken(idToken);
       // Staff access must end as soon as an admin disables or moves the account.
       const staffRole = normalizeRole(decoded.role);
-      if (staffRole && staffRole !== 'patient') decoded = await auth.verifyIdToken(idToken, true);
+      if (staffRole && staffRole !== 'patient') {
+        decoded = await auth.verifyIdToken(idToken, true);
+      } else {
+        // Patients: confirm the account still exists and is enabled, at most once
+        // a minute per person, so a deleted or disabled account stops working quickly.
+        const last = patientChecked.get(decoded.uid) || 0;
+        if (Date.now() - last > PATIENT_RECHECK_MS) {
+          const account = await auth.getUser(decoded.uid);
+          if (account.disabled) throw new Error('Account disabled.');
+          if (patientChecked.size > 5000) patientChecked.clear();
+          patientChecked.set(decoded.uid, Date.now());
+        }
+      }
       const email = String(decoded.email || '').trim().toLowerCase();
       let role = normalizeRole(decoded.role || decoded['https://enfieldroyalclinic.com/role']);
       let branchId = decoded.branchId || decoded.clinicId || null;
@@ -141,10 +155,12 @@ function createFirebaseUsers(firebaseConfig) {
       });
     },
     async deleteUser(uid) {
+      patientChecked.delete(uid); // the next request re-checks and finds the account gone
       // The app also keeps a copy of the profile in Firestore: users/{uid}.
       try {
         const { getFirestore } = require('firebase-admin/firestore');
-        await getFirestore(app).collection('users').doc(uid).delete();
+        // The project's database is named "default" (not the standard "(default)").
+        await getFirestore(app, process.env.FIRESTORE_DATABASE_ID || 'default').collection('users').doc(uid).delete();
       } catch (error) {
         // A project without Firestore has no copy to remove.
         const absent = error?.code === 5 || /SERVICE_DISABLED|has not been used/.test(String(error?.message));
