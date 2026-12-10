@@ -174,6 +174,57 @@ function createAdminService({ store, users }) {
     };
   }
 
+  /** Chart series and a recent-activity feed for the web dashboard (no medical data). */
+  function analytics(region) {
+    const list = appointments({ region });
+    const live = list.filter((a) => a.status !== 'canceled');
+    const now = new Date();
+    const day = (offset) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
+    // The current week, Monday to Sunday, so upcoming bookings show too.
+    const names = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const sinceMonday = (now.getDay() + 6) % 7;
+    const daily = [];
+    for (let i = 0; i < 7; i += 1) {
+      const d = day(i - sinceMonday);
+      daily.push({ label: names[d.getDay()], date: dateKey(d), count: live.filter((a) => a.date === dateKey(d)).length });
+    }
+    const weekly = [];
+    for (let i = 7; i >= 0; i -= 1) {
+      const from = dateKey(day(-(i * 7 + 6)));
+      const to = dateKey(day(-(i * 7)));
+      weekly.push({ label: `W${8 - i}`, date: to, count: live.filter((a) => a.date >= from && a.date <= to).length });
+    }
+    const monthly = [];
+    for (let i = 5; i >= 0; i -= 1) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const key = dateKey(d).slice(0, 7);
+      const label = d.toLocaleString('en-US', { month: 'short' });
+      monthly.push({ label, date: key, count: live.filter((a) => a.date.startsWith(key)).length });
+    }
+    const today = todayKey();
+    const todays = list.filter((a) => a.date === today);
+    const recent = [...list]
+      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+      .slice(0, 8)
+      .map((a) => ({
+        id: a.id,
+        at: a.createdAt,
+        status: a.status,
+        text: `${a.patientName} booked ${a.treatment} at ${a.branchName}`,
+        branchName: a.branchName,
+      }));
+    return {
+      today: {
+        total: todays.length,
+        completed: todays.filter((a) => a.status === 'completed').length,
+        canceled: todays.filter((a) => a.status === 'canceled').length,
+        upcoming: todays.filter((a) => a.status === 'upcoming' || a.status === 'pending').length,
+      },
+      series: { daily, weekly, monthly },
+      recent,
+    };
+  }
+
   // ── Input validation ──
   function branchInput(body, current) {
     const value = (key) => String(body[key] !== undefined ? body[key] : current?.[key] || '').trim().slice(0, 200);
@@ -215,7 +266,7 @@ function createAdminService({ store, users }) {
     items: store.baseTreatments().filter((t) => t.status !== 'retired'),
   });
 
-  return { dashboard, appointments, listBranches, getBranch, listStaff, branchInput, treatmentInput, treatments, invalid };
+  return { dashboard, analytics, appointments, listBranches, getBranch, listStaff, branchInput, treatmentInput, treatments, invalid };
 }
 
 module.exports = { createAdminService };

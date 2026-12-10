@@ -21,6 +21,9 @@ function loadServiceAccount({ serviceAccountPath, serviceAccountJson }) {
 
 function normalizeRole(value) {
   const role = String(value || '').trim().toLowerCase().replace(/[-\s]+/g, '_');
+  if (role === 'super_admin' || role === 'superadmin') {
+    return 'super_admin';
+  }
   if (role === 'admin' || role === 'regional_admin' || role === 'regionaladmin') {
     return 'admin';
   }
@@ -146,6 +149,9 @@ function createFirebaseUsers(firebaseConfig) {
     },
     createManager({ email, name, branchId, region }) {
       return this.createStaff({ email, name, claims: { role: 'clinic_manager', branchId, clinicId: branchId, region } });
+    },
+    createAdmin({ email, name }) {
+      return this.createStaff({ email, name, claims: { role: 'admin' } });
     },
     createDoctor({ email, name, doctorId, branchId, region }) {
       return this.createStaff({

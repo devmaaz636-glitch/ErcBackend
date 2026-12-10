@@ -9,6 +9,7 @@ const { createManagerService } = require('./managerService');
 const { createRedisStorage } = require('./storage/redisStorage');
 const { createRedisFileStore } = require('./storage/fileStore');
 const { registerDoctorLogins } = require('./doctorLogins');
+const { createAudit, registerPlatform } = require('./platform');
 const { registerAccountDeletion } = require('./accountDeletion');
 
 class ApiError extends Error {
@@ -668,7 +669,20 @@ function createApp({
 
   // ── Head-office admin ──
   const admin = createAdminService({ store: patientPortal, users });
-  const adminOnly = [requireUser, requireRole('admin')];
+  // Super admins (developers / head of operations) may use every head-office route too.
+  const adminOnly = [requireUser, requireRole('admin', 'super_admin')];
+  const audit = createAudit(redis);
+  // Every change made through the admin APIs is written to the audit log.
+  app.use('/api/admin', (req, res, next) => {
+    if (req.method !== 'GET') {
+      res.on('finish', () => {
+        if (res.statusCode < 400 && req.user) {
+          audit.record(req.user, `${req.method} ${req.baseUrl}${req.path}`, { status: res.statusCode });
+        }
+      });
+    }
+    next();
+  });
   const ADMIN_ERRORS = new Set(['INVALID_INPUT', 'NAME_IN_USE', 'BRANCH_HAS_APPOINTMENTS', 'EMAIL_EXISTS', 'LAST_MANAGER']);
   const run = async (task) => {
     try {
@@ -686,6 +700,10 @@ function createApp({
 
   app.get('/api/admin/dashboard', ...adminOnly, async (req, res) => {
     res.json({ ok: true, ...(await admin.dashboard(regionOf(req))) });
+  });
+
+  app.get('/api/admin/analytics', ...adminOnly, (req, res) => {
+    res.json({ ok: true, ...admin.analytics(regionOf(req)) });
   });
 
   app.get('/api/admin/appointments', ...adminOnly, (req, res) => {
@@ -827,6 +845,17 @@ Enfield Royal Clinics`,
     res.json({ ok: true, emailed: await sendSetupLink(manager.email, manager.name) });
   });
 
+  registerPlatform(app, {
+    requireUser,
+    requireRole,
+    users,
+    redis,
+    audit,
+    sendSetupLink,
+    store: patientPortal,
+    ApiError,
+    mailConfigured: Boolean(config.smtp?.host),
+  });
   registerDoctorLogins(app, { adminOnly, store: patientPortal, users, sendSetupLink, ApiError });
   registerAccountDeletion(app, {
     requireUser,
