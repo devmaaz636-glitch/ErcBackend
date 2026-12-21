@@ -34,6 +34,8 @@ function channelKey(uid) {
   return `notify:channel:${uid}`;
 }
 
+const SUPER_CHANNEL = 'notify:super';
+
 function devicesKey(uid) {
   return `notify:devices:${uid}`;
 }
@@ -302,10 +304,38 @@ function createNotifications({ redis, mailer, resolveUserEmail }) {
       delivery.pushMeta = pushResult;
     }
 
+    await publishSuper({ ...item, uid });
     return {
       delivered: delivery.inApp || delivery.email || delivery.push,
       item,
       delivery,
+    };
+  }
+
+  /** A copy for the web super-admin console. User feeds and mobile clients are unchanged. */
+  async function publishSuper(payload) {
+    try {
+      if (payload && typeof redis.publish === 'function') {
+        await redis.publish(SUPER_CHANNEL, JSON.stringify(payload));
+      }
+    } catch {
+      /* the person's own notification already went out */
+    }
+  }
+
+  function subscribeSuper(onMessage) {
+    if (typeof redis.duplicate !== 'function') return () => {};
+    const subscriber = redis.duplicate();
+    subscriber.subscribe(SUPER_CHANNEL);
+    subscriber.on('message', (_ch, payload) => {
+      try {
+        onMessage(JSON.parse(payload));
+      } catch {
+        /* ignore bad payloads */
+      }
+    });
+    return () => {
+      subscriber.unsubscribe(SUPER_CHANNEL).finally(() => subscriber.quit());
     };
   }
 
@@ -339,7 +369,9 @@ function createNotifications({ redis, mailer, resolveUserEmail }) {
     listFeed,
     markFeedRead,
     publishEvent,
+    publishSuper,
     subscribe,
+    subscribeSuper,
     registerDevice,
     unregisterDevice,
     listDeviceTokens,

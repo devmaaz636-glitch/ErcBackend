@@ -153,6 +153,12 @@ function createFirebaseUsers(firebaseConfig) {
     createAdmin({ email, name }) {
       return this.createStaff({ email, name, claims: { role: 'admin' } });
     },
+    createSuper({ email, name }) {
+      return this.createStaff({ email, name, claims: { role: 'super_admin' } });
+    },
+    async setName(uid, name) {
+      await auth.updateUser(uid, { displayName: name });
+    },
     createDoctor({ email, name, doctorId, branchId, region }) {
       return this.createStaff({
         email,

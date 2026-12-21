@@ -112,7 +112,7 @@ function registerPlatform(app, { requireUser, requireRole, users, redis, audit, 
         activeAdmins: admins.filter((a) => !a.disabled).length,
         managers: managers.length,
       },
-      branches: store.branches().length,
+      branches: store.branches().filter((branch) => !branch.seeded).length,
     });
   });
 }

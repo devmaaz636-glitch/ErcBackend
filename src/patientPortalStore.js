@@ -130,6 +130,9 @@ const REGIONS = [
 // Booking-screen branch ids that mean the same clinic as a manager branch id.
 const BRANCH_ALIASES = { 'br-viera': 'br-nyc', 'br-islamabad': 'br-lahore' };
 const branchKey = (value) => BRANCH_ALIASES[value] || value || '';
+const SEED_BRANCH_IDS = new Set(CLINICS.map((clinic) => branchKey(clinic.branchId)));
+const SEED_DOCTOR_IDS = new Set(DOCTORS.map((doctor) => doctor.id));
+const SEED_TREATMENT_IDS = new Set(TREATMENTS.map((item) => item.id));
 
 // Departments the patient app has dedicated category chips for.
 const CATEGORY_IDS = {
@@ -219,6 +222,13 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
   let quotas = []; // { id, branchId, treatmentId, target }
   const managerUids = new Map(); // uid -> branchId
 
+  function markSeeds() {
+    doctors = doctors.map((item) => (SEED_DOCTOR_IDS.has(item.id) ? { ...item, seeded: true } : item));
+    branches = branches.map((item) => (SEED_BRANCH_IDS.has(item.id) ? { ...item, seeded: true } : item));
+    baseTreatments = baseTreatments.map((item) => (SEED_TREATMENT_IDS.has(item.id) ? { ...item, seeded: true } : item));
+  }
+  markSeeds();
+
   function appointments(uid) {
     if (!appointmentsByPatient.has(uid)) appointmentsByPatient.set(uid, []);
     return appointmentsByPatient.get(uid);
@@ -269,6 +279,7 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
     if (Array.isArray(data.branches) && data.branches.length) branches = data.branches;
     if (Array.isArray(data.baseTreatments) && data.baseTreatments.length) baseTreatments = data.baseTreatments;
     quotas = Array.isArray(data.quotas) ? data.quotas : [];
+    markSeeds();
   }
 
   /**
@@ -419,7 +430,7 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
 
   function publicDoctor(doctor) {
     // Login email and private contact details never go to patients.
-    const { email, contact, weeklySchedule, loginDisabled, ...rest } = doctor;
+    const { email, contact, weeklySchedule, loginDisabled, seeded, ...rest } = doctor;
     const hours = approvedHours(doctor.id);
     return {
       ...rest,
@@ -728,16 +739,16 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
       };
     },
     catalog({ branchId } = {}) {
-      const treatments = treatmentsFor(branchId);
+      const treatments = treatmentsFor(branchId).map(({ seeded, ...item }) => item);
       return {
         treatments,
         doctors: bookableDoctors(branchId).map(publicDoctor),
         categories: categoriesFor(treatments),
         banners: BANNERS,
         // The booking screens match on the clinic's own ids.
-        clinics: branches.filter((b) => b.status !== 'inactive').map((b) => ({ ...b, id: b.clinicId || b.id, branchId: b.branchId || b.id })),
+        clinics: branches.filter((b) => b.status !== 'inactive').map(({ seeded, ...b }) => ({ ...b, id: b.clinicId || b.id, branchId: b.branchId || b.id })),
         regions: REGIONS,
-        popular: popularTreatments(branchId),
+        popular: popularTreatments(branchId).map(({ seeded, ...item }) => item),
       };
     },
 

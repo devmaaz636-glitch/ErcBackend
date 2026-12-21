@@ -103,6 +103,7 @@ function createAdminService({ store, users }) {
       doctorCount: doctors.length,
       managerCount: managers.length,
       quotaPercent: target ? Math.min(100, Math.round((reached / target) * 100)) : null,
+      seeded: Boolean(branch.seeded),
     };
   }
 

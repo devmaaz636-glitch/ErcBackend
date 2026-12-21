@@ -10,6 +10,7 @@ const { createRedisStorage } = require('./storage/redisStorage');
 const { createRedisFileStore } = require('./storage/fileStore');
 const { registerDoctorLogins } = require('./doctorLogins');
 const { createAudit, registerPlatform } = require('./platform');
+const { registerSuperConsole } = require('./superConsole');
 const { registerAccountDeletion } = require('./accountDeletion');
 
 class ApiError extends Error {
@@ -857,6 +858,20 @@ Enfield Royal Clinics`,
     mailConfigured: Boolean(config.smtp?.host),
   });
   registerDoctorLogins(app, { adminOnly, store: patientPortal, users, sendSetupLink, ApiError });
+  registerSuperConsole(app, {
+    superOnly: [requireUser, requireRole('super_admin')],
+    store: patientPortal,
+    storage,
+    users,
+    admin,
+    redis,
+    audit,
+    files,
+    notifications,
+    ApiError,
+    sendSetupLink,
+    mailConfigured: Boolean(config.smtp?.host),
+  });
   registerAccountDeletion(app, {
     requireUser,
     requireRole,
