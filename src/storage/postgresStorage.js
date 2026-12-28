@@ -30,6 +30,12 @@ CREATE TABLE IF NOT EXISTS manager_logins (uid text PRIMARY KEY, branch_id text 
 CREATE TABLE IF NOT EXISTS branches (id text PRIMARY KEY, position integer NOT NULL, data jsonb NOT NULL);
 CREATE TABLE IF NOT EXISTS base_treatments (id text PRIMARY KEY, position integer NOT NULL, data jsonb NOT NULL);
 CREATE TABLE IF NOT EXISTS quotas (id text PRIMARY KEY, data jsonb NOT NULL);
+-- Small named documents (for example the super console's issue list).
+CREATE TABLE IF NOT EXISTS app_state (
+  key text PRIMARY KEY,
+  data jsonb NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
 -- Append-only record of who did what. Never updated or deleted by the app.
 CREATE TABLE IF NOT EXISTS audit_log (
   id bigserial PRIMARY KEY,
@@ -239,6 +245,18 @@ function createPostgresStorage(pool) {
   return {
     kind: 'postgres',
     init: () => pool.query(SCHEMA),
+    kv: {
+      async get(key) {
+        const { rows } = await pool.query('SELECT data FROM app_state WHERE key = $1', [key]);
+        return rows.length ? rows[0].data : null;
+      },
+      async set(key, value) {
+        await pool.query(
+          'INSERT INTO app_state (key, data) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = now()',
+          [key, JSON.stringify(value)]
+        );
+      },
+    },
     audit: {
       async add(entry) {
         const { at, actorUid, actorEmail, actorRole, action, ...detail } = entry;

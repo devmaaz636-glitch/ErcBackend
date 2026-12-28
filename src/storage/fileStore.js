@@ -23,6 +23,37 @@ function createRedisFileStore(redis) {
 }
 
 /**
+ * Files in the same PostgreSQL database as the records: backed up together and
+ * no extra service. `fallback` still serves files saved in Redis before the move.
+ */
+function createPostgresFileStore(pool, fallback) {
+  return {
+    kind: 'postgres',
+    init: () =>
+      pool.query(`CREATE TABLE IF NOT EXISTS files (
+        kind text NOT NULL, id text NOT NULL, content_type text NOT NULL DEFAULT '',
+        data bytea NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (kind, id))`),
+    put: async (kind, id, base64, contentType) => {
+      await pool.query(
+        `INSERT INTO files (kind, id, content_type, data) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (kind, id) DO UPDATE SET content_type = EXCLUDED.content_type, data = EXCLUDED.data`,
+        [kind, id, contentType || '', Buffer.from(base64, 'base64')]
+      );
+    },
+    get: async (kind, id) => {
+      const { rows } = await pool.query('SELECT data FROM files WHERE kind = $1 AND id = $2', [kind, id]);
+      if (rows.length) return rows[0].data.toString('base64');
+      return fallback ? fallback.get(kind, id) : null;
+    },
+    remove: async (kind, id) => {
+      await pool.query('DELETE FROM files WHERE kind = $1 AND id = $2', [kind, id]);
+      await fallback?.remove(kind, id);
+    },
+  };
+}
+
+/**
  * `bucket` is a Firebase Admin (Google Cloud Storage) bucket. The Admin SDK is
  * the only client: keep the bucket's security rules closed to everyone else.
  * `fallback` still serves files saved before the move.
@@ -72,10 +103,17 @@ async function openFirebaseBucket(firebaseConfig) {
   return bucket;
 }
 
-async function createFileStore({ config, redis }) {
+async function createFileStore({ config, redis, storage }) {
   const fromRedis = createRedisFileStore(redis);
-  if (!config.firebase.storageBucket) return fromRedis;
+  if (!config.firebase.storageBucket) {
+    if (storage?.pool) {
+      const store = createPostgresFileStore(storage.pool, fromRedis);
+      await store.init();
+      return store;
+    }
+    return fromRedis;
+  }
   return createBucketFileStore(await openFirebaseBucket(config.firebase), fromRedis);
 }
 
-module.exports = { createFileStore, createRedisFileStore, createBucketFileStore, openFirebaseBucket, KINDS };
+module.exports = { createFileStore, createRedisFileStore, createPostgresFileStore, createBucketFileStore, openFirebaseBucket, KINDS };

@@ -87,8 +87,10 @@ function registerSuperConsole(app, {
 
   async function loadIssues() {
     try {
-      const raw = await redis.get(ISSUES_KEY);
-      const parsed = raw ? JSON.parse(raw) : [];
+      // The database when there is one; Redis still answers for issues saved before the move.
+      const stored = storage?.kv ? await storage.kv.get(ISSUES_KEY) : null;
+      const raw = stored ? null : await redis.get(ISSUES_KEY);
+      const parsed = stored || (raw ? JSON.parse(raw) : []);
       return Array.isArray(parsed) ? parsed : [];
     } catch {
       return [];
@@ -96,7 +98,9 @@ function registerSuperConsole(app, {
   }
 
   async function saveIssues(items) {
-    await redis.set(ISSUES_KEY, JSON.stringify(items.slice(0, ISSUE_CAP)));
+    const kept = items.slice(0, ISSUE_CAP);
+    if (storage?.kv) await storage.kv.set(ISSUES_KEY, kept);
+    else await redis.set(ISSUES_KEY, JSON.stringify(kept));
   }
 
   function forPatient(issues, uid) {

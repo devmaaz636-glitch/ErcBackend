@@ -23,6 +23,7 @@ async function connectPostgres(url) {
     throw error;
   }
   const storage = createPostgresStorage(pool);
+  storage.pool = pool;
   try {
     await storage.init();
   } catch (error) {

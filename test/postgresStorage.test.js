@@ -217,4 +217,25 @@ describe('PostgreSQL storage', () => {
     assert.equal(rows[0].actorEmail, 'a@test.com');
     assert.match(rows[0].at, /^20\d\d-/);
   });
+
+  it('keeps uploaded files in the database and still reads older ones from Redis', async () => {
+    const { createFileStore } = require('../src/storage/fileStore');
+    const files = await createFileStore({ config: { firebase: {} }, redis, storage });
+    assert.equal(files.kind, 'postgres');
+    const bytes = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x00, 0xff, 0x10]);
+    await files.put('document', 'doc-1', bytes.toString('base64'), 'application/pdf');
+    assert.equal(await files.get('document', 'doc-1'), bytes.toString('base64'));
+    assert.equal(await redis.get('patient-doc:doc-1'), null, 'not written to Redis');
+    await redis.set('patient-doc:old-1', 'b2xk');
+    assert.equal(await files.get('document', 'old-1'), 'b2xk');
+    await files.remove('document', 'doc-1');
+    assert.equal(await files.get('document', 'doc-1'), null);
+  });
+
+  it('keeps small named documents (super console issues) in the database', async () => {
+    assert.equal(await storage.kv.get('super:issues:v1'), null);
+    await storage.kv.set('super:issues:v1', [{ id: 'i1', title: 'Broken link' }]);
+    await storage.kv.set('super:issues:v1', [{ id: 'i1', title: 'Broken link' }, { id: 'i2', title: 'Slow' }]);
+    assert.deepEqual((await storage.kv.get('super:issues:v1')).map((x) => x.id), ['i1', 'i2']);
+  });
 });

@@ -46,7 +46,7 @@ async function main() {
   let storage;
   try {
     storage = await createStorage({ config, redis });
-    const files = await createFileStore({ config, redis });
+    const files = await createFileStore({ config, redis, storage });
     app = createApp({ redis, mailer, users, config, storage, files });
     await app.locals.ready;
     console.log(`[storage] records are in ${storage.kind}, files in ${files.kind}`);
