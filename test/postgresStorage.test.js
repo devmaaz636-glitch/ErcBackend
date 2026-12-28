@@ -200,4 +200,10 @@ describe('PostgreSQL storage', () => {
     storage.save = realSave;
     assert.equal((await book('other', date, '11:00 AM')).status, 201);
   });
+
+  it('refuses to start a second API instance on the same database', async () => {
+    await assert.rejects(connectPostgres(url), /Another API instance/);
+    // the first instance is unaffected
+    assert.equal((await server.call('other', '/api/patient/appointments')).status, 200);
+  });
 });
