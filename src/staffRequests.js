@@ -1,3 +1,4 @@
+const { randomUUID } = require('node:crypto');
 /**
  * Doctor leave / working-hours requests and the manager alerts they raise.
  * The shared store keeps the saved copy; this restores it after a restart.
@@ -26,8 +27,8 @@ function createStaffRequests({ getBranch }) {
     createDoctorScheduleRequest(input = {}) {
       const now = new Date();
       const created = input.createdAt || now.toISOString();
-      const id = input.id || `dsr-${Date.now()}`;
-      const alertId = input.alertId || `malert-dsr-${Date.now()}`;
+      const id = input.id || `dsr-${randomUUID()}`;
+      const alertId = input.alertId || `malert-dsr-${randomUUID()}`;
       const mode = String(input.mode || 'hours').toLowerCase() === 'leave' ? 'leave' : 'hours';
       const doctorName = String(input.doctorName || 'Doctor').trim() || 'Doctor';
       const leaveFrom = input.leaveFrom || null;
@@ -117,13 +118,14 @@ function createStaffRequests({ getBranch }) {
         items,
       };
     },
-    getManagerAlert(_branchId, id) {
-      const alert = alerts.find((item) => item.id === id);
+    getManagerAlert(branchId, id) {
+      // A manager may only open alerts addressed to their own branch.
+      const alert = alerts.find((item) => item.id === id && item.targetBranchId === branchId);
       return alert ? hydrate(alert) : null;
     },
 
-    updateManagerAlert(_branchId, id, input = {}) {
-      const alert = alerts.find((item) => item.id === id);
+    updateManagerAlert(branchId, id, input = {}) {
+      const alert = alerts.find((item) => item.id === id && item.targetBranchId === branchId);
       if (!alert) return null;
       const action = String(input.action || '').toLowerCase();
       const decision = action.startsWith('approve') ? 'approved' : action.startsWith('decline') ? 'declined' : null;

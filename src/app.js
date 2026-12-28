@@ -1105,7 +1105,7 @@ Enfield Royal Clinics`,
   });
 
   app.get('/api/manager/alerts/:id', requireUser, requireManager, (req, res) => {
-    const item = staff.getManagerAlert(req.user.branchId, req.params.id);
+    const item = staff.getManagerAlert(patientPortal.branchKey(req.user.branchId), req.params.id);
     if (!item) throw new ApiError(404, 'NOT_FOUND', 'Alert not found.');
     res.json({ ok: true, item });
   });
@@ -1134,11 +1134,11 @@ Enfield Royal Clinics`,
   }
 
   app.patch('/api/manager/alerts/:id', requireUser, requireManager, async (req, res) => {
-    const existing = staff.getManagerAlert(req.user.branchId, req.params.id);
+    const existing = staff.getManagerAlert(patientPortal.branchKey(req.user.branchId), req.params.id);
     if (existing && existing.targetBranchId !== patientPortal.branchKey(req.user.branchId)) {
       throw new ApiError(404, 'NOT_FOUND', 'Alert not found.');
     }
-    const item = staff.updateManagerAlert(req.user.branchId, req.params.id, req.body || {});
+    const item = staff.updateManagerAlert(patientPortal.branchKey(req.user.branchId), req.params.id, req.body || {});
     if (!item) throw new ApiError(404, 'NOT_FOUND', 'Alert not found.');
 
     // A manager decision changes what patients can book, so save it.
