@@ -15,6 +15,8 @@ const config = {
   port: int('PORT', 4000),
   // Number of proxy hops in front of the server (0 when the app talks to it directly).
   trustProxy: Number.parseInt(process.env.TRUST_PROXY || '0', 10) || 0,
+  // true = admin and super admin must sign in with a second factor (needs MFA turned on in Firebase).
+  requireMfa: process.env.REQUIRE_MFA === 'true',
   corsOrigins: (process.env.CORS_ORIGINS || (process.env.NODE_ENV === 'production' ? '' : '*'))
     .split(',')
     .map((origin) => origin.trim())

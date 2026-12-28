@@ -123,6 +123,8 @@ function createFirebaseUsers(firebaseConfig) {
         // When the person last typed their password (seconds).
         authTime: decoded.auth_time || 0,
         emailVerified: decoded.email_verified,
+        // Signed in with a second factor (Firebase multi-factor authentication).
+        mfa: Boolean(decoded.firebase?.sign_in_second_factor),
       };
     },
     /**

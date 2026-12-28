@@ -179,6 +179,9 @@ function createApp({
       }
 
       req.user = await users.verifyIdToken(token);
+      if (config.requireMfa && (req.user.role === 'admin' || req.user.role === 'super_admin') && !req.user.mfa) {
+        throw new ApiError(403, 'MFA_REQUIRED', 'Two-step sign-in is required for this account. Add a second factor and sign in again.');
+      }
       next();
     } catch (error) {
       if (error instanceof ApiError) return next(error);
