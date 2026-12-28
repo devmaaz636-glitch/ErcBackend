@@ -154,14 +154,46 @@ function isoDate(value) {
   return /^\d{4}-\d{2}-\d{2}$/.test(next) ? next : '';
 }
 
-function todayKey() {
+// Each branch keeps its own clock. A branch can name an IANA zone itself; if not,
+// the clinic's city decides, then its region.
+const REGION_ZONES = {
+  UAE: 'Asia/Dubai', KSA: 'Asia/Riyadh', Oman: 'Asia/Muscat', Pakistan: 'Asia/Karachi', USA: 'America/New_York',
+};
+const BRANCH_ZONES = { 'br-tomball': 'America/Chicago' };
+
+function validZone(zone) {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: zone });
+    return typeof zone === 'string' && zone.includes('/');
+  } catch {
+    return false;
+  }
+}
+
+// How far the zone's clock is ahead of UTC at this instant, in milliseconds.
+function zoneOffsetMs(zone, ms) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+  }).formatToParts(new Date(ms));
+  const get = (type) => Number(parts.find((part) => part.type === type).value);
+  return Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second')) - Math.floor(ms / 1000) * 1000;
+}
+
+// Today's date (YYYY-MM-DD) on the clock of a zone; without a zone, the server's.
+function todayKey(zone) {
   const now = new Date();
+  if (zone && validZone(zone)) {
+    const parts = new Intl.DateTimeFormat('en-US', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(now);
+    const get = (type) => parts.find((part) => part.type === type).value;
+    return `${get('year')}-${get('month')}-${get('day')}`;
+  }
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 }
 
-function isPastDate(value) {
+function isPastDate(value, zone) {
   const date = isoDate(value);
-  return Boolean(date && date < todayKey());
+  return Boolean(date && date < todayKey(zone));
 }
 
 function toDateLabel(value) {
@@ -184,12 +216,18 @@ function endTime(start, durationMin) {
 }
 
 // Start of a "09:00 AM" slot on an ISO date, as a Date.
-function slotStart(date, time) {
+function slotStart(date, time, zone) {
   const match = String(time).match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
   if (!match || !isoDate(date)) return null;
   let hours = Number(match[1]) % 12;
   if (match[3].toUpperCase() === 'PM') hours += 12;
   const [year, month, day] = date.split('-').map(Number);
+  if (zone && validZone(zone)) {
+    // The instant at which that wall-clock time happens in the branch's zone.
+    const wall = Date.UTC(year, month - 1, day, hours, Number(match[2]));
+    const first = wall - zoneOffsetMs(zone, wall);
+    return new Date(wall - zoneOffsetMs(zone, first));
+  }
   return new Date(year, month - 1, day, hours, Number(match[2]));
 }
 
@@ -332,6 +370,14 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
 
   const branchById = (id) => branches.find((item) => item.id === branchKey(id)) || null;
 
+  /** The clock a branch runs on. */
+  const zoneOfBranch = (id) => {
+    const branch = branchById(id);
+    if (!branch) return undefined;
+    if (validZone(branch.timeZone)) return branch.timeZone;
+    return BRANCH_ZONES[branch.id] || REGION_ZONES[branch.region] || undefined;
+  };
+
   const activeDoctors = (branchId) =>
     doctors.filter(
       (item) => item.status !== 'inactive' && (!branchId || item.branchId === branchKey(branchId))
@@ -348,6 +394,8 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
       : doctor.department === treatment.department;
 
   const appointmentBranch = (item) => doctorById(item.doctorId)?.branchId || branchKey(item.branchId);
+  const zoneOfDoctor = (doctorId) => zoneOfBranch(doctorById(doctorId)?.branchId);
+  const zoneOfAppointment = (item) => zoneOfBranch(appointmentBranch(item));
 
   function categoriesFor(list) {
     const known = new Map(CATEGORIES.map((item) => [item.id, item]));
@@ -364,15 +412,16 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
   // ── Rules ──────────────────────────────────────────────────────────────────
   function availableSlots(doctorId, date) {
     const doctor = doctorById(doctorId);
-    if (!doctor || doctor.status === 'inactive' || !isoDate(date) || isPastDate(date)) return [];
+    const zone = doctor ? zoneOfBranch(doctor.branchId) : undefined;
+    if (!doctor || doctor.status === 'inactive' || !isoDate(date) || isPastDate(date, zone)) return [];
     if (branchById(doctor.branchId)?.status === 'inactive') return [];
     const weekday = new Date(`${date}T00:00:00`).getDay();
     if (onLeave(doctorId, date)) return [];
     const hours = approvedHours(doctorId);
     const day = hours ? hours[WEEKDAY_KEYS[weekday]] : null;
     if (hours ? !day?.enabled : !doctor.workingDays.includes(weekday)) return [];
-    const from = day ? slotStart(date, day.start) : null;
-    const until = day ? slotStart(date, day.end) : null;
+    const from = day ? slotStart(date, day.start, zone) : null;
+    const until = day ? slotStart(date, day.end, zone) : null;
     const reserved = [...appointmentsByPatient.values()]
       .flat()
       .filter((item) => item.doctorId === doctorId && item.date === date && item.status !== 'canceled')
@@ -381,7 +430,7 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
     return SLOTS.filter((slot) => {
       if (reserved.includes(slot)) return false;
       // Today: hide times that have already started.
-      const start = slotStart(date, slot);
+      const start = slotStart(date, slot, zone);
       if (start && from && start < from) return false;
       if (start && until && start >= until) return false;
       return !start || start.getTime() > now;
@@ -389,7 +438,7 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
   }
 
   function assertChangeAllowed(item, verb) {
-    const start = slotStart(item.date, item.time);
+    const start = slotStart(item.date, item.time, zoneOfAppointment(item));
     if (start && start.getTime() - Date.now() < CHANGE_WINDOW_HOURS * 3600 * 1000) {
       throw bookingError(
         'INVALID_STATUS',
@@ -470,7 +519,7 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
   }
 
   function sortKey(item) {
-    const start = slotStart(item.date, item.time);
+    const start = slotStart(item.date, item.time, zoneOfAppointment(item));
     return start ? String(start.getTime()).padStart(15, '0') : `${item.date}`;
   }
 
@@ -536,7 +585,6 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
    *  - "upcoming": the next session is already booked
    */
   function followUps(uid) {
-    const today = todayKey();
     const byTreatment = new Map();
     for (const apt of appointments(uid)) {
       if (!apt.treatmentId) continue;
@@ -549,7 +597,7 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
       const total = Number(treatment?.sessions || Math.max(...list.map((a) => Number(a.sessions) || 1)));
       const completed = list.filter((a) => a.status === 'completed');
       const next = list
-        .filter((a) => ACTIVE_STATUSES.includes(a.status) && a.date >= today)
+        .filter((a) => ACTIVE_STATUSES.includes(a.status) && a.date >= todayKey(zoneOfAppointment(a)))
         .sort((a, b) => `${a.date}${a.time}`.localeCompare(`${b.date}${b.time}`))[0] || null;
       const last = completed.slice().sort((a, b) => b.date.localeCompare(a.date))[0] || null;
       let status = null;
@@ -613,14 +661,15 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
       };
     },
     doctorDashboard(doctorId) {
-      const today = todayKey();
+      const zone = zoneOfDoctor(doctorId);
+      const today = todayKey(zone);
       const all = doctorAppointments(doctorId);
       const todays = all.filter((a) => a.date === today && a.status !== 'canceled');
       const upcoming = all.filter((a) => a.status === 'upcoming' && a.date >= today);
       const pending = all.filter((a) => a.status === 'pending' && a.date >= today);
       const next =
         upcoming.find((a) => {
-          const start = slotStart(a.date, a.time);
+          const start = slotStart(a.date, a.time, zone);
           return start && start.getTime() >= Date.now();
         }) || null;
       const followUpList = [];
@@ -646,7 +695,7 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
       };
     },
     doctorPatients(doctorId) {
-      const today = todayKey();
+      const today = todayKey(zoneOfDoctor(doctorId));
       const grouped = new Map();
       for (const item of doctorAppointments(doctorId)) {
         if (!grouped.has(item.patientUid)) grouped.set(item.patientUid, []);
@@ -673,7 +722,7 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
       const item = findForDoctor(doctorId, id);
       if (!item) return null;
       const action = String(input.action || '').toLowerCase();
-      const today = todayKey();
+      const today = todayKey(zoneOfDoctor(doctorId));
       if (action === 'confirm') {
         if (item.status !== 'pending') throw bookingError('INVALID_STATUS', 'Only a pending request can be confirmed.');
         if (item.date < today) throw bookingError('INVALID_STATUS', 'This date has passed. Reschedule it first.');
@@ -774,6 +823,8 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
     // ── Branches, base treatments and quotas (admin) ──
     branches: () => branches.slice(),
     branch: branchById,
+    branchZone: zoneOfBranch,
+    isValidZone: validZone,
     saveBranch(input, id) {
       let branch = id ? branchById(id) : null;
       if (id && !branch) return null;
@@ -791,7 +842,7 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
       return branch;
     },
     openAppointments(branchId) {
-      const today = todayKey();
+      const today = todayKey(zoneOfBranch(branchId));
       return this.branchAppointments(branchId).filter((a) => ACTIVE_STATUSES.includes(a.status) && a.date >= today);
     },
     setBranchStatus(id, status) {
@@ -886,13 +937,12 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
     erasePatient(uid) {
       const alias = `deleted-${require('node:crypto').randomUUID()}`;
       const now = new Date().toISOString();
-      const today = todayKey();
       const cancelled = [];
       const kept = (appointmentsByPatient.get(uid) || []).map((item) => {
         const { notes, visitNotes, cancelReason, rescheduleReason, ...rest } = item;
         const next = { ...rest, patientUid: alias, patientName: 'Deleted patient', updatedAt: now };
         if (ACTIVE_STATUSES.includes(next.status)) {
-          if (next.date >= today) cancelled.push({ ...next });
+          if (next.date >= todayKey(zoneOfAppointment(item))) cancelled.push({ ...next });
           next.status = 'canceled';
           next.cancelReason = 'Patient account deleted';
         }
@@ -940,7 +990,7 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
     deactivateDoctor(branchId, id) {
       const doctor = doctorById(id);
       if (!doctor || doctor.branchId !== branchKey(branchId)) return null;
-      const today = todayKey();
+      const today = todayKey(zoneOfBranch(doctor.branchId));
       const open = doctorAppointments(id).filter((a) => ACTIVE_STATUSES.includes(a.status) && a.date >= today);
       if (open.length) {
         throw bookingError(
@@ -1062,7 +1112,7 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
       if (!treatment || !doctor || !date || !time || !canPerform(doctor, treatment)) {
         throw bookingError('INVALID_BOOKING', 'Choose a treatment, eligible doctor, date and available time.');
       }
-      if (isPastDate(date)) {
+      if (isPastDate(date, zoneOfBranch(doctor.branchId))) {
         throw bookingError('INVALID_BOOKING', 'Please choose today or a future date.');
       }
       if (!availableSlots(doctor.id, date).includes(time)) {
@@ -1122,7 +1172,7 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
         assertChangeAllowed(item, 'rescheduled');
         const date = isoDate(input.date);
         const time = String(input.time || '').trim();
-        if (isPastDate(date)) {
+        if (isPastDate(date, zoneOfAppointment(item))) {
           throw bookingError('SLOT_UNAVAILABLE', 'Please choose today or a future date.');
         }
         if (!date || !time || !availableSlots(item.doctorId, date).includes(time)) {
@@ -1147,4 +1197,4 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
   };
 }
 
-module.exports = { createPatientPortalStore };
+module.exports = { createPatientPortalStore, slotStart, todayKey, validZone };

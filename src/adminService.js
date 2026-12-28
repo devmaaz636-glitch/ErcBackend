@@ -104,6 +104,7 @@ function createAdminService({ store, users }) {
       managerCount: managers.length,
       quotaPercent: target ? Math.min(100, Math.round((reached / target) * 100)) : null,
       seeded: Boolean(branch.seeded),
+      timeZone: store.branchZone(branch.id) || '',
     };
   }
 
@@ -239,6 +240,9 @@ function createAdminService({ store, users }) {
     };
     if (!input.name || !input.city || !input.address) throw invalid('Name, city and address are required.');
     if (!regionKeys().includes(input.region)) throw invalid('Choose a region.');
+    // Optional: the clinic's own time zone (for example Asia/Dubai). Empty = use the region's default.
+    input.timeZone = value('timeZone');
+    if (input.timeZone && !store.isValidZone(input.timeZone)) throw invalid('Enter a valid time zone such as Asia/Dubai.');
     input.shortAddress = input.address;
     return input;
   }
