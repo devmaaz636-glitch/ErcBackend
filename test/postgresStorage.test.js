@@ -206,4 +206,15 @@ describe('PostgreSQL storage', () => {
     // the first instance is unaffected
     assert.equal((await server.call('other', '/api/patient/appointments')).status, 200);
   });
+
+  it('keeps the audit log in its own table', async () => {
+    const { createAudit } = require('../src/platform');
+    const audit = createAudit(redis, storage.audit);
+    await audit.record({ uid: 'u1', email: 'a@test.com', role: 'doctor' }, 'doctor.read-appointment', { target: 'apt-1' });
+    const rows = await audit.list(5);
+    assert.equal(rows[0].action, 'doctor.read-appointment');
+    assert.equal(rows[0].target, 'apt-1');
+    assert.equal(rows[0].actorEmail, 'a@test.com');
+    assert.match(rows[0].at, /^20\d\d-/);
+  });
 });

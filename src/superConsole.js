@@ -614,7 +614,7 @@ function registerSuperConsole(app, {
     });
   });
 
-  app.get('/api/super/patients/:id', ...superOnly, async (req, res) => {
+  app.get('/api/super/patients/:id', ...superOnly, (req, _res, next) => { audit.record(req.user, 'super.read-patient', { target: req.params.id }); next(); }, async (req, res) => {
     const item = await patientDetail(req.params.id);
     if (!item) missing('Patient not found.');
     res.json({ ok: true, item });
@@ -930,7 +930,7 @@ function registerSuperConsole(app, {
     missing('Report not found.');
   });
 
-  app.get('/api/super/documents/:patientUid/:docId', ...superOnly, async (req, res) => {
+  app.get('/api/super/documents/:patientUid/:docId', ...superOnly, (req, _res, next) => { audit.record(req.user, 'super.read-document', { target: `${req.params.patientUid}/${req.params.docId}` }); next(); }, async (req, res) => {
     const doc = store.getDocument(req.params.patientUid, req.params.docId);
     if (!doc) missing('Document not found.');
     const data = await files.get('document', doc.id);

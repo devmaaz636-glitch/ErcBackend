@@ -8,7 +8,11 @@
 const AUDIT_KEY = 'audit:log';
 const AUDIT_MAX = 2000;
 
-function createAudit(redis) {
+/**
+ * Writes to the database when there is one (kept for good), otherwise to a
+ * capped Redis list.
+ */
+function createAudit(redis, db) {
   return {
     async record(user, action, detail = {}) {
       const entry = {
@@ -20,6 +24,7 @@ function createAudit(redis) {
         ...detail,
       };
       try {
+        if (db) return await db.add(entry);
         await redis.lpush(AUDIT_KEY, JSON.stringify(entry));
         await redis.ltrim(AUDIT_KEY, 0, AUDIT_MAX - 1);
       } catch (error) {
@@ -27,6 +32,7 @@ function createAudit(redis) {
       }
     },
     async list(limit = 100) {
+      if (db) return db.list(Math.min(limit, 1000));
       const rows = await redis.lrange(AUDIT_KEY, 0, Math.min(limit, AUDIT_MAX) - 1);
       return rows.map((row) => {
         try {

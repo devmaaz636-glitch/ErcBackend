@@ -30,6 +30,17 @@ CREATE TABLE IF NOT EXISTS manager_logins (uid text PRIMARY KEY, branch_id text 
 CREATE TABLE IF NOT EXISTS branches (id text PRIMARY KEY, position integer NOT NULL, data jsonb NOT NULL);
 CREATE TABLE IF NOT EXISTS base_treatments (id text PRIMARY KEY, position integer NOT NULL, data jsonb NOT NULL);
 CREATE TABLE IF NOT EXISTS quotas (id text PRIMARY KEY, data jsonb NOT NULL);
+-- Append-only record of who did what. Never updated or deleted by the app.
+CREATE TABLE IF NOT EXISTS audit_log (
+  id bigserial PRIMARY KEY,
+  at timestamptz NOT NULL DEFAULT now(),
+  actor_uid text NOT NULL DEFAULT '',
+  actor_email text NOT NULL DEFAULT '',
+  actor_role text NOT NULL DEFAULT '',
+  action text NOT NULL,
+  detail jsonb NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS audit_log_at ON audit_log (at DESC);
 `;
 
 const newestFirst = (a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
@@ -228,6 +239,22 @@ function createPostgresStorage(pool) {
   return {
     kind: 'postgres',
     init: () => pool.query(SCHEMA),
+    audit: {
+      async add(entry) {
+        const { at, actorUid, actorEmail, actorRole, action, ...detail } = entry;
+        await pool.query(
+          'INSERT INTO audit_log (at, actor_uid, actor_email, actor_role, action, detail) VALUES ($1, $2, $3, $4, $5, $6)',
+          [at, actorUid, actorEmail, actorRole, action, JSON.stringify(detail)]
+        );
+      },
+      async list(limit) {
+        const { rows } = await pool.query('SELECT * FROM audit_log ORDER BY id DESC LIMIT $1', [limit]);
+        return rows.map((r) => ({
+          at: r.at.toISOString(), actorUid: r.actor_uid, actorEmail: r.actor_email,
+          actorRole: r.actor_role, action: r.action, ...r.detail,
+        }));
+      },
+    },
     load,
     save,
     async getProfile(uid) {

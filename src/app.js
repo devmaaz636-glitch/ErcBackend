@@ -317,7 +317,23 @@ function createApp({
     }
   });
 
+  /**
+   * Accountability: records who opened or changed patient data. Fire and forget,
+   * so a logging problem never blocks care. Put it after the role checks.
+   */
+  const trail = (action) => (req, _res, next) => {
+    audit.record(req.user, action, {
+      target: String(req.params?.id || req.params?.uid || ''),
+      branchId: req.user?.branchId || '',
+    });
+    next();
+  };
+
   app.get('/api/me', requireUser, limitByUser('me', 600), async (req, res) => {
+    // One "sign-in" entry per staff member per 12 hours.
+    if (req.user.role !== 'patient' && (await limitedBy(`signin:${req.user.uid}`, 1, 12 * 3600))) {
+      audit.record(req.user, 'signin', {});
+    }
     const profile =
       req.user.role === 'patient' ? await getPatientProfile(req.user.uid) : null;
     const doctor =
@@ -490,7 +506,7 @@ function createApp({
     res.json({ ok: true, items: patientPortal.doctorAppointments(req.doctor.id) });
   });
 
-  app.get('/api/doctor/appointments/:id', ...doctorOnly, async (req, res) => {
+  app.get('/api/doctor/appointments/:id', ...doctorOnly, trail('doctor.read-appointment'), async (req, res) => {
     const detail = patientPortal.doctorAppointment(req.doctor.id, req.params.id);
     if (!detail) throw new ApiError(404, 'NOT_FOUND', 'Appointment not found.');
     const patient = await patientContact(detail.appointment.patientUid, detail.appointment.patientName);
@@ -520,7 +536,7 @@ function createApp({
     res.json({ ok: true, item });
   });
 
-  app.get('/api/doctor/appointments/:id/document', ...doctorOnly, async (req, res) => {
+  app.get('/api/doctor/appointments/:id/document', ...doctorOnly, trail('doctor.read-document'), async (req, res) => {
     const detail = patientPortal.doctorAppointment(req.doctor.id, req.params.id);
     const meta = detail?.appointment?.document;
     if (!meta) throw new ApiError(404, 'NOT_FOUND', 'No document attached.');
@@ -534,11 +550,11 @@ function createApp({
     res.json({ ok: true, ...patientPortal.availability(req.doctor.id, date) });
   });
 
-  app.get('/api/doctor/patients', ...doctorOnly, (req, res) => {
+  app.get('/api/doctor/patients', ...doctorOnly, trail('doctor.list-patients'), (req, res) => {
     res.json({ ok: true, items: patientPortal.doctorPatients(req.doctor.id) });
   });
 
-  app.put('/api/doctor/patients/:uid/medical', ...doctorOnly, async (req, res) => {
+  app.put('/api/doctor/patients/:uid/medical', ...doctorOnly, trail('doctor.edit-medical'), async (req, res) => {
     if (!patientPortal.doctorMayEditMedical(req.doctor.id, req.params.uid)) {
       throw new ApiError(404, 'NOT_FOUND', 'Patient not found.');
     }
@@ -795,7 +811,7 @@ function createApp({
   const admin = createAdminService({ store: patientPortal, users });
   // Super admins (developers / head of operations) may use every head-office route too.
   const adminOnly = [requireUser, requireRole('admin', 'super_admin')];
-  const audit = createAudit(redis);
+  const audit = createAudit(redis, storage.audit);
   // Every change made through the admin APIs is written to the audit log.
   app.use('/api/admin', (req, res, next) => {
     if (req.method !== 'GET') {
@@ -835,7 +851,7 @@ function createApp({
     res.json({ ok: true, regions: patientPortal.regions.map((r) => r.key), items });
   });
 
-  app.get('/api/admin/appointments/:id', ...adminOnly, (req, res) => {
+  app.get('/api/admin/appointments/:id', ...adminOnly, trail('admin.read-appointment'), (req, res) => {
     const item = admin.appointments().find((a) => a.id === req.params.id);
     res.json({ ok: true, item: must(item, 'Appointment not found.') });
   });
@@ -1074,7 +1090,7 @@ Enfield Royal Clinics`,
     res.json({ ok: true, stats: manager.stats(items), items });
   });
 
-  app.get('/api/manager/appointments/:id', ...managerOnly, (req, res) => {
+  app.get('/api/manager/appointments/:id', ...managerOnly, trail('manager.read-appointment'), (req, res) => {
     const item = manager.appointments(req.user.branchId).find((a) => a.id === req.params.id);
     res.json({ ok: true, item: found(item, 'Appointment not found.') });
   });
@@ -1167,11 +1183,11 @@ Enfield Royal Clinics`,
     res.json({ ok: true, departments: manager.DEPARTMENTS, items: manager.listDoctors(req.user.branchId) });
   });
 
-  app.get('/api/manager/patients', ...managerOnly, async (req, res) => {
+  app.get('/api/manager/patients', ...managerOnly, trail('manager.list-patients'), async (req, res) => {
     res.json({ ok: true, ...(await manager.listPatients(req.user.branchId)) });
   });
 
-  app.get('/api/manager/patients/:id', ...managerOnly, async (req, res) => {
+  app.get('/api/manager/patients/:id', ...managerOnly, trail('manager.read-patient'), async (req, res) => {
     const item = await manager.getPatient(req.user.branchId, req.params.id);
     res.json({ ok: true, item: found(item, 'Patient not found.') });
   });
