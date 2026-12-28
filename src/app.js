@@ -97,6 +97,32 @@ function createApp({
     next();
   });
 
+  /** True while this key is under its limit (fixed window); fails open if Redis errors. */
+  async function limitedBy(key, max, windowSeconds) {
+    try {
+      const k = `rl:${key}`;
+      const count = await redis.incr(k);
+      if (count === 1) await redis.expire(k, windowSeconds);
+      return count <= max;
+    } catch {
+      return true;
+    }
+  }
+
+  function sendVerificationEmail(email, name) {
+    if (typeof users.emailVerificationLink !== 'function') return;
+    users
+      .emailVerificationLink(email)
+      .then((link) =>
+        mailer.sendMail({
+          to: email,
+          subject: 'Confirm your Enfield Royal Clinics email',
+          text: `Hello ${name || ''},\n\nConfirm your email address here:\n${link}\n\nIf you did not create this account, you can ignore this email.\n\nEnfield Royal Clinics`,
+        })
+      )
+      .catch((error) => console.error(`[mail] verification link not sent: ${error.message}`));
+  }
+
   const reset = createPasswordReset({
     redis,
     mailer,
@@ -261,18 +287,7 @@ function createApp({
     try {
       const result = await users.createPatientAccount({ email, password, fullName });
       // Ask the person to confirm the address. Never blocks or fails the signup.
-      if (typeof users.emailVerificationLink === 'function') {
-        users
-          .emailVerificationLink(result.email)
-          .then((link) =>
-            mailer.sendMail({
-              to: result.email,
-              subject: 'Confirm your Enfield Royal Clinics email',
-              text: `Hello ${result.name},\n\nConfirm your email address here:\n${link}\n\nIf you did not create this account, you can ignore this email.\n\nEnfield Royal Clinics`,
-            })
-          )
-          .catch((error) => console.error(`[mail] verification link not sent: ${error.message}`));
-      }
+      sendVerificationEmail(result.email, result.name);
       res.status(201).json({ ok: true, ...result });
     } catch (error) {
       if (error?.code === 'INVALID_EMAIL' || error?.code === 'INVALID_NAME' || error?.code === 'WEAK_PASSWORD') {
@@ -600,6 +615,11 @@ function createApp({
   });
 
   app.post('/api/patient/appointments', requireUser, limitByUser('booking', 30), requireRole('patient'), async (req, res) => {
+    // A booking needs a confirmed email address, so clinics can reach the patient.
+    if (req.user.emailVerified === false) {
+      if (await limitedBy(`verify:${req.user.uid}`, 3, 3600)) sendVerificationEmail(req.user.email, req.user.name);
+      throw new ApiError(403, 'EMAIL_NOT_VERIFIED', 'Please confirm your email address first. We have sent you a confirmation link.');
+    }
     try {
       const item = patientPortal.createAppointment(req.user.uid, req.user, req.body || {});
       await patientPortal.flush();

@@ -122,6 +122,7 @@ function createFirebaseUsers(firebaseConfig) {
         doctorId: decoded.doctorId || null,
         // When the person last typed their password (seconds).
         authTime: decoded.auth_time || 0,
+        emailVerified: decoded.email_verified,
       };
     },
     /**
