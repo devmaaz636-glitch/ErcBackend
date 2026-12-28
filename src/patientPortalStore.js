@@ -144,6 +144,8 @@ const CATEGORY_IDS = {
 const categoryIdFor = (department) =>
   CATEGORY_IDS[department] || String(department || 'other').toLowerCase().replace(/[^a-z0-9]+/g, '-');
 
+// No 0/O or 1/I/L, so a code is hard to misread.
+const CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
 const ACTIVE_STATUSES = ['pending', 'upcoming'];
 const WEEKDAY_KEYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
 
@@ -393,6 +395,15 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
         'INVALID_STATUS',
         `This appointment is within ${CHANGE_WINDOW_HOURS} hours, so it can no longer be ${verb} in the app. Please call the clinic.`
       );
+    }
+  }
+
+  /** Short code staff read out and patients quote. Random, and never repeats one in use. */
+  function newRequestCode() {
+    const used = new Set([...appointmentsByPatient.values()].flat().map((item) => item.requestId));
+    for (;;) {
+      const code = 'APT-' + [...require('node:crypto').randomBytes(6)].map((b) => CODE_ALPHABET[b % CODE_ALPHABET.length]).join('');
+      if (!used.has(code)) return code;
     }
   }
 
@@ -1063,7 +1074,7 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
       const now = new Date().toISOString();
       const item = {
         id: `apt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        requestId: `APT-${String(Date.now()).slice(-6)}`,
+        requestId: newRequestCode(),
         patientUid: uid,
         patientName: String(profile?.name || input.fullName || 'Patient').trim(),
         treatmentId: treatment.id,
