@@ -1047,6 +1047,9 @@ function registerSuperConsole(app, {
     const role = text(req.body?.role, 40).toLowerCase();
     const email = text(req.body?.email, 160).toLowerCase();
     const name = text(req.body?.name, 120);
+    if (role === 'super_admin') {
+      throw new ApiError(403, 'SUPER_ADMIN_CLI_ONLY', 'Super admin accounts can only be created from the command line (npm run create-staff).');
+    }
     if (!STAFF_ROLES.includes(role)) invalid('Choose a role.');
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || name.length < 2) invalid('Enter the name and a valid email.');
     const needsBranch = role === 'clinic_manager' || role === 'doctor';

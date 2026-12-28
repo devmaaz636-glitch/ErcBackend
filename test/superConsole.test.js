@@ -300,6 +300,10 @@ describe('super admin console', () => {
     assert.ok(list.json.subjects.users.some((item) => item.id === 'p1'));
     assert.equal((await call('admin', `/api/super/issues/${aboutUser.json.item.id}`, 'DELETE')).status, 403);
 
+    const makeSuper = await call('boss', '/api/super/people', 'POST', { role: 'super_admin', name: 'Eve Super', email: 'eve@test.com' });
+    assert.equal(makeSuper.status, 403);
+    assert.equal(makeSuper.json.error, 'SUPER_ADMIN_CLI_ONLY');
+
     const invited = await call('boss', '/api/super/people', 'POST', {
       role: 'admin',
       name: 'Hana Admin',
