@@ -124,3 +124,27 @@ describe('authentication hardening', () => {
     assert.equal((await call('POST', '/api/notifications/events', { body: { type: 'profileChanges', title: 'x', body: 'y' } })).status, 401);
   });
 });
+
+describe('security headers', () => {
+  it('sends them on every answer, including errors', async () => {
+    const app = createApp({
+      redis: new Redis({ keyPrefix: 'headers:' }),
+      mailer: { sendMail: async () => ({}) },
+      users: { verifyIdToken: async () => { throw new Error('x'); } },
+      config: { trustProxy: 0, otpSecret: 'test-otp-secret-16+', reset: {} },
+    });
+    await app.locals.ready;
+    const local = http.createServer(app);
+    await new Promise((resolve) => local.listen(0, '127.0.0.1', resolve));
+    const res = await new Promise((resolve, reject) => {
+      http.get({ host: '127.0.0.1', port: local.address().port, path: '/api/me' }, (r) => { r.resume(); r.on('end', () => resolve(r)); }).on('error', reject);
+    });
+    await new Promise((resolve) => local.close(resolve));
+    assert.equal(res.statusCode, 401);
+    assert.equal(res.headers['x-content-type-options'], 'nosniff');
+    assert.equal(res.headers['x-frame-options'], 'SAMEORIGIN');
+    assert.ok(res.headers['strict-transport-security']);
+    assert.equal(res.headers['x-powered-by'], undefined);
+    assert.equal(res.headers['cross-origin-resource-policy'], 'cross-origin');
+  });
+});

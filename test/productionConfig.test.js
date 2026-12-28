@@ -25,3 +25,12 @@ describe('production start-up checks', () => {
     assert.equal(productionProblems({ ...good, otpSecret: 'short' }).length, 1);
   });
 });
+
+describe('log masking', () => {
+  const { maskEmail } = require('../src/passwordReset');
+  it('hides most of an email address', () => {
+    assert.equal(maskEmail('debra.holt@example.com'), 'de***@example.com');
+    assert.equal(maskEmail('a@b.co'), 'a***@b.co');
+    assert.equal(maskEmail(''), '***@');
+  });
+});

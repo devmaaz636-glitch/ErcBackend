@@ -11,6 +11,12 @@ class ResetError extends Error {
   }
 }
 
+/** For logs: keep just enough to tell cases apart (jo***@example.com). */
+function maskEmail(value) {
+  const [name = '', domain = ''] = String(value || '').split('@');
+  return `${name.slice(0, 2)}***@${domain}`;
+}
+
 function normalizeEmail(value) {
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
 }
@@ -123,7 +129,7 @@ function createPasswordReset({ redis, mailer, users, secret, settings }) {
         minutes: Math.round(settings.codeTtlSeconds / 60),
       });
     } catch (error) {
-      console.error(`[reset] email to ${email} failed: ${error.message}`);
+      console.error(`[reset] email to ${maskEmail(email)} failed: ${error.message}`);
       await redis.multi().del(codeKey).del(cooldownKey).decr(sendsKey).exec();
       throw new ResetError(502, 'EMAIL_FAILED', 'We could not send the email. Please try again.');
     }
@@ -220,4 +226,4 @@ function createPasswordReset({ redis, mailer, users, secret, settings }) {
   return { requestCode, verifyCode, confirmReset };
 }
 
-module.exports = { createPasswordReset, ResetError, passwordProblem, normalizeEmail, keys };
+module.exports = { createPasswordReset, ResetError, passwordProblem, normalizeEmail, maskEmail, keys };

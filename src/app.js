@@ -1,5 +1,6 @@
 const express = require('express');
 const cors = require('cors');
+const helmet = require('helmet');
 const { createPasswordReset, ResetError } = require('./passwordReset');
 const { createNotifications, ALERT_KEYS } = require('./notifications');
 const { createStaffRequests } = require('./staffRequests');
@@ -32,6 +33,8 @@ function createApp({
   const app = express();
   const corsOrigins = config.corsOrigins || ['*'];
   app.disable('x-powered-by');
+  // Security headers. Pictures are shown by the web portal, which lives on another address.
+  app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
   app.set('trust proxy', config.trustProxy);
   app.use(
     cors({
