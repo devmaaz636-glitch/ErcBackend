@@ -475,6 +475,13 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
     return appointments(patientUid).some((item) => item.doctorId === doctorId);
   }
 
+  /** Editing a medical record needs a confirmed or completed visit, not just a booking request. */
+  function doctorMayEditMedical(doctorId, patientUid) {
+    return appointments(patientUid).some(
+      (item) => item.doctorId === doctorId && (item.status === 'upcoming' || item.status === 'completed')
+    );
+  }
+
   function medical(uid) {
     const record = medicalByPatient.get(uid);
     return {
@@ -702,6 +709,7 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
     // ── Medical record (patient writes own; their doctor may edit) ──
     getMedical: medical,
     doctorHasPatient,
+    doctorMayEditMedical,
     saveMedical(uid, input = {}, updatedBy = 'patient') {
       const text = (value, max) => String(value || '').trim().slice(0, max);
       const allergies = (Array.isArray(input.allergies) ? input.allergies : [])

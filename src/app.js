@@ -476,7 +476,7 @@ function createApp({
   });
 
   app.put('/api/doctor/patients/:uid/medical', ...doctorOnly, async (req, res) => {
-    if (!patientPortal.doctorHasPatient(req.doctor.id, req.params.uid)) {
+    if (!patientPortal.doctorMayEditMedical(req.doctor.id, req.params.uid)) {
       throw new ApiError(404, 'NOT_FOUND', 'Patient not found.');
     }
     const record = patientPortal.saveMedical(req.params.uid, req.body || {}, req.doctor.name);
