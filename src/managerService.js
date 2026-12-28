@@ -9,10 +9,8 @@ const DAY_LABELS = { monday: 'Monday', tuesday: 'Tuesday', wednesday: 'Wednesday
 
 const { DEPARTMENTS } = require('./departments');
 
-function todayKey() {
-  const now = new Date();
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-}
+// Today on a branch's own clock (see patientPortalStore).
+const { todayKey } = require('./patientPortalStore');
 
 const pad = (value) => String(value).padStart(2, '0');
 
@@ -55,7 +53,7 @@ function createManagerService({ store, contactFor }) {
   }
 
   function stats(items) {
-    const today = todayKey();
+    const today = todayKey(store.branchZone(items[0]?.branchId));
     const count = (status) => items.filter((a) => a.status === status).length;
     return [
       { id: 'today', icon: 'calendar-outline', value: pad(items.filter((a) => a.date === today && a.status !== 'canceled').length), label: "Today's Appointments" },
@@ -70,8 +68,8 @@ function createManagerService({ store, contactFor }) {
     const branch = branchInfo(branchId);
     const all = store.doctorAppointments(doctor.id);
     const { weeklySchedule } = store.doctorSchedule(doctor.id);
-    const today = todayKey();
-    const hours = weeklySchedule[DAYS[new Date().getDay()]];
+    const today = todayKey(store.branchZone(doctor.branchId));
+    const hours = weeklySchedule[DAYS[new Date(`${today}T00:00:00`).getDay()]];
     const working = Boolean(hours?.enabled);
     const treatments = store
       .branchTreatments(branchId)
@@ -326,7 +324,8 @@ function createManagerService({ store, contactFor }) {
     const all = appointments(branchId);
     const pending = listRequests(branchId).items.filter((a) => a.status === 'pending' || a.status === 'rescheduled');
     const doctors = listDoctors(branchId).sort((a, b) => b.consults - a.consults);
-    const period = todayKey().slice(0, 7);
+    const zone = store.branchZone(branchId);
+    const period = todayKey(zone).slice(0, 7);
     const sessions = new Map();
     for (const a of all) {
       if (a.status === 'canceled' || !a.date.startsWith(period)) continue;
@@ -358,7 +357,7 @@ function createManagerService({ store, contactFor }) {
     return {
       clinic: branch,
       stats: stats(all),
-      appointments: all.filter((a) => a.date >= todayKey() && a.status !== 'canceled').slice(0, 5),
+      appointments: all.filter((a) => a.date >= todayKey(zone) && a.status !== 'canceled').slice(0, 5),
       appointmentRequests: pending,
       pendingApprovals: pending.length,
       doctors,
