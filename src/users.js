@@ -48,6 +48,8 @@ function createFirebaseUsers(firebaseConfig) {
   const auth = getAuth(app);
   const PATIENT_RECHECK_MS = 60 * 1000;
   const patientChecked = new Map(); // uid -> when the account was last confirmed
+  const STAFF_CACHE_MS = 60 * 1000;
+  let staffCache = null; // { at, all } - see listStaff
 
   return {
     async findByEmail(email) {
@@ -122,30 +124,43 @@ function createFirebaseUsers(firebaseConfig) {
         authTime: decoded.auth_time || 0,
       };
     },
-    /** Accounts holding a staff role, for the admin's directory. */
+    /**
+     * Accounts holding a staff role, for the admin's directory. Firebase has no
+     * "list by role", so the whole account list is scanned once and kept for a
+     * minute; every change made through this module clears it.
+     */
     async listStaff(role) {
-      const found = [];
-      let pageToken;
-      do {
-        const page = await auth.listUsers(1000, pageToken);
-        for (const user of page.users) {
-          if (normalizeRole(user.customClaims?.role) !== role) continue;
-          found.push({
-            uid: user.uid,
-            name: user.displayName || user.email,
-            email: user.email,
-            branchId: user.customClaims?.branchId || user.customClaims?.clinicId || null,
-            disabled: Boolean(user.disabled),
-            doctorId: user.customClaims?.doctorId || null,
-            lastSignIn: user.metadata?.lastSignInTime || null,
-          });
-        }
-        pageToken = page.pageToken;
-      } while (pageToken);
-      return found.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+      if (!staffCache || Date.now() - staffCache.at > STAFF_CACHE_MS) {
+        const all = [];
+        let pageToken;
+        do {
+          const page = await auth.listUsers(1000, pageToken);
+          for (const user of page.users) {
+            const userRole = normalizeRole(user.customClaims?.role);
+            if (!userRole || userRole === 'patient') continue;
+            all.push({
+              role: userRole,
+              uid: user.uid,
+              name: user.displayName || user.email,
+              email: user.email,
+              branchId: user.customClaims?.branchId || user.customClaims?.clinicId || null,
+              disabled: Boolean(user.disabled),
+              doctorId: user.customClaims?.doctorId || null,
+              lastSignIn: user.metadata?.lastSignInTime || null,
+            });
+          }
+          pageToken = page.pageToken;
+        } while (pageToken);
+        staffCache = { at: Date.now(), all };
+      }
+      return staffCache.all
+        .filter((person) => person.role === role)
+        .map(({ role: _role, ...person }) => person)
+        .sort((x, y) => String(x.name).localeCompare(String(y.name)));
     },
     /** A new account only: existing people are never silently given staff access. */
     async createStaff({ email, name, claims }) {
+      staffCache = null;
       try {
         await auth.getUserByEmail(email);
         const error = new Error('An account with this email already exists.');
@@ -156,6 +171,7 @@ function createFirebaseUsers(firebaseConfig) {
       }
       const user = await auth.createUser({ email, displayName: name });
       await auth.setCustomUserClaims(user.uid, claims);
+      staffCache = null;
       return { uid: user.uid, name, email, branchId: claims.branchId, disabled: false, lastSignIn: null };
     },
     createManager({ email, name, branchId, region }) {
@@ -168,6 +184,7 @@ function createFirebaseUsers(firebaseConfig) {
       return this.createStaff({ email, name, claims: { role: 'super_admin' } });
     },
     async setName(uid, name) {
+      staffCache = null;
       await auth.updateUser(uid, { displayName: name });
     },
     createDoctor({ email, name, doctorId, branchId, region }) {
@@ -178,6 +195,7 @@ function createFirebaseUsers(firebaseConfig) {
       });
     },
     async deleteUser(uid) {
+      staffCache = null;
       patientChecked.delete(uid); // the next request re-checks and finds the account gone
       // The app also keeps a copy of the profile in Firestore: users/{uid}.
       try {
@@ -196,11 +214,13 @@ function createFirebaseUsers(firebaseConfig) {
       }
     },
     async setManagerBranch(uid, branchId, region) {
+      staffCache = null;
       const record = await auth.getUser(uid);
       await auth.setCustomUserClaims(uid, { ...(record.customClaims || {}), branchId, clinicId: branchId, region });
       await auth.revokeRefreshTokens(uid);
     },
     async setDisabled(uid, disabled) {
+      staffCache = null;
       await auth.updateUser(uid, { disabled });
       if (disabled) await auth.revokeRefreshTokens(uid);
     },
