@@ -1071,6 +1071,9 @@ function createPatientPortalStore({ redis, storage = createRedisStorage(redis) }
       if (patientHasSlot(uid, date, time)) {
         throw bookingError('SLOT_UNAVAILABLE', 'You already have an appointment at this time.');
       }
+      if (String(input.notes || '').length > 500) {
+        throw bookingError('INVALID_BOOKING', 'Notes can be up to 500 characters.');
+      }
       const now = new Date().toISOString();
       const item = {
         id: `apt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,

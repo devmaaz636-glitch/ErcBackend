@@ -148,3 +148,40 @@ describe('security headers', () => {
     assert.equal(res.headers['cross-origin-resource-policy'], 'cross-origin');
   });
 });
+
+describe('free-text limits', () => {
+  it('refuses oversized text and notes', async () => {
+    const app = createApp({
+      redis: new Redis({ keyPrefix: 'limits:' }),
+      mailer: { sendMail: async () => ({}) },
+      users: { verifyIdToken: async () => ({ uid: 'lim', email: 'l@t.com', name: 'L', role: 'patient' }) },
+      config: { trustProxy: 0, otpSecret: 'test-otp-secret-16+', reset: {} },
+    });
+    await app.locals.ready;
+    const local = http.createServer(app);
+    await new Promise((resolve) => local.listen(0, '127.0.0.1', resolve));
+    const send = (body) =>
+      new Promise((resolve, reject) => {
+        const payload = JSON.stringify(body);
+        const req = http.request(
+          { host: '127.0.0.1', port: local.address().port, path: '/api/patient/appointments', method: 'POST',
+            headers: { Authorization: 'Bearer x', 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } },
+          (res) => { let d = ''; res.on('data', (c) => (d += c)); res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(d || '{}') })); }
+        );
+        req.on('error', reject);
+        req.end(payload);
+      });
+    const huge = await send({ notes: 'x'.repeat(2001) });
+    assert.equal(huge.status, 400);
+    assert.equal(huge.json.error, 'FIELD_TOO_LONG');
+    const d = new Date(Date.now() + 5 * 86400000);
+    if (d.getDay() === 0) d.setDate(d.getDate() + 1);
+    const date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const base = { treatmentId: 'laser-hair-removal', doctorId: 'dr-ahmed-khan', date, time: '10:00 AM' };
+    const long = await send({ ...base, notes: 'x'.repeat(501) });
+    assert.equal(long.status, 400);
+    assert.equal(long.json.error, 'INVALID_BOOKING');
+    assert.match(long.json.message, /500 characters/);
+    await new Promise((resolve) => local.close(resolve));
+  });
+});

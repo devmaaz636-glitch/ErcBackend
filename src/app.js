@@ -56,6 +56,20 @@ function createApp({
       : smallJson(req, res, next)
   );
 
+  // No free-text field in an ordinary request needs more than 2000 characters.
+  const MAX_TEXT = 2000;
+  const tooLong = (value, depth = 0) =>
+    typeof value === 'string'
+      ? value.length > MAX_TEXT
+      : depth < 4 && value && typeof value === 'object' && Object.values(value).some((item) => tooLong(item, depth + 1));
+  app.use((req, _res, next) => {
+    const upload = req.path === '/api/patient/documents' || req.path === '/api/images';
+    if (!upload && tooLong(req.body)) {
+      return next(new ApiError(400, 'FIELD_TOO_LONG', 'One of the fields is too long.'));
+    }
+    next();
+  });
+
   const reset = createPasswordReset({
     redis,
     mailer,
