@@ -24,7 +24,7 @@
     "firebase-admin": "^13.10.0",
     "helmet": "^9.0.0",
     "ioredis": "^5.11.1",
-    "nodemailer": "^7.0.13",
+    "nodemailer": "^11.4.1",
     "pg": "^8.23.1"
   },
   "devDependencies": {
