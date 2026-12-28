@@ -89,6 +89,22 @@ describe('doctor access to medical records', () => {
     assert.equal((await edit()).status, 200);
   });
 
+  const upload = (body) =>
+    call('patient', '/api/patient/documents', 'POST', { appointmentId: appointment.id, name: 'scan', ...body });
+  const b64 = (hex) => Buffer.from(hex, 'hex').toString('base64');
+
+  it('accepts a real PDF and a real PNG', async () => {
+    assert.equal((await upload({ mimeType: 'application/pdf', data: Buffer.from('%PDF-1.4 x').toString('base64') })).status, 201);
+    assert.equal((await upload({ mimeType: 'image/png', data: b64('89504e470d0a1a0a00') })).status, 201);
+  });
+
+  it('refuses files whose bytes do not match the label', async () => {
+    assert.equal((await upload({ mimeType: 'application/pdf', data: Buffer.from('hello world').toString('base64') })).status, 400);
+    assert.equal((await upload({ mimeType: 'image/png', data: Buffer.from('%PDF-1.4 x').toString('base64') })).status, 400);
+    assert.equal((await upload({ mimeType: 'image/jpeg', data: b64('89504e470d0a1a0a00') })).status, 400);
+    assert.equal((await upload({ name: 'n'.repeat(121), mimeType: 'application/pdf', data: Buffer.from('%PDF-1.4 x').toString('base64') })).status, 400);
+  });
+
   it('loses edit access when the visit is cancelled', async () => {
     await call('doctor', `/api/doctor/appointments/${appointment.id}`, 'PATCH', { action: 'cancel', reason: 'Test' });
     assert.equal((await edit()).status, 404);

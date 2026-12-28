@@ -643,7 +643,16 @@ function createApp({
     if (!/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
       throw new ApiError(400, 'INVALID_DOCUMENT', 'The file could not be read.');
     }
-    const size = Buffer.from(data, 'base64').length;
+    const bytes = Buffer.from(data, 'base64');
+    const size = bytes.length;
+    if (name.length > 120) {
+      throw new ApiError(400, 'INVALID_DOCUMENT', 'The file name is too long.');
+    }
+    // Trust the file's own bytes, not the label the app sent.
+    const realType = bytes.slice(0, 5).toString() === '%PDF-' ? 'application/pdf' : imageType(bytes);
+    if (realType !== mimeType) {
+      throw new ApiError(400, 'INVALID_DOCUMENT_TYPE', 'The file is not a valid PDF, JPG, PNG or WebP.');
+    }
     if (size > MAX_DOCUMENT_BYTES) {
       throw new ApiError(400, 'DOCUMENT_TOO_LARGE', 'Files can be up to 5 MB.');
     }

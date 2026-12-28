@@ -221,12 +221,12 @@ describe('super admin console', () => {
       appointmentId: booking.id,
       name: 'consent.png',
       mimeType: 'image/png',
-      data: 'YQ==',
+      data: Buffer.from('89504e470d0a1a0a00', 'hex').toString('base64'),
     });
     assert.equal(uploaded.status, 201);
     const file = await call('boss', `/api/super/documents/p1/${uploaded.json.item.id}`);
     assert.equal(file.status, 200);
-    assert.equal(file.json.data, 'YQ==');
+    assert.equal(file.json.data, Buffer.from('89504e470d0a1a0a00', 'hex').toString('base64'));
     assert.equal((await call('patient', `/api/super/documents/p1/${uploaded.json.item.id}`)).status, 403);
     assert.equal((await call('admin', `/api/super/documents/p1/${uploaded.json.item.id}`)).status, 403);
   });
