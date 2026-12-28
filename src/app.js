@@ -75,7 +75,8 @@ function createApp({
   app.use('/api', (req, res, next) => {
     if (req.method !== 'GET' || req.query?.limit === undefined) return next();
     const limit = Number.parseInt(String(req.query.limit), 10);
-    const offset = req.query.cursor === undefined ? 0 : Number(Buffer.from(String(req.query.cursor), 'base64url').toString('utf8'));
+    const cursorText = req.query.cursor === undefined ? '0' : Buffer.from(String(req.query.cursor), 'base64url').toString('utf8');
+    const offset = /^\d{1,9}$/.test(cursorText) ? Number(cursorText) : -1;
     if (!Number.isInteger(limit) || limit < 1 || limit > 200 || !Number.isInteger(offset) || offset < 0) {
       return next(new ApiError(400, 'INVALID_PAGE', 'limit must be 1-200 and cursor must come from a previous answer.'));
     }
