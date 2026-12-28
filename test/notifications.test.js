@@ -68,3 +68,30 @@ describe('notification delivery and read history', () => {
     assert.equal(persisted.find((item) => item.id === second.item.id).read, false);
   });
 });
+
+describe('notification email', () => {
+  it('sends the email with the message escaped', async () => {
+    const redis = new Redis();
+    const sent = [];
+    const notifications = createNotifications({
+      redis,
+      mailer: { sendMail: async (mail) => sent.push(mail) },
+      resolveUserEmail: async () => 'person@example.com',
+    });
+    await notifications.savePreferences('mail-user', {
+      channels: { inApp: true, email: true, push: false },
+      alerts: { bookingUpdates: true },
+    });
+    const result = await notifications.publishEvent({
+      uid: 'mail-user',
+      type: 'bookingUpdates',
+      title: 'Booked',
+      body: 'Hello <b>there</b> & welcome',
+    });
+    assert.equal(result.delivery?.emailError, undefined);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].to, 'person@example.com');
+    assert.match(sent[0].html, /Hello &lt;b&gt;there&lt;\/b&gt; &amp; welcome/);
+    await redis.quit();
+  });
+});

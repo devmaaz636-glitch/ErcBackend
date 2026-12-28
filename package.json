@@ -14,7 +14,8 @@
     "set-role": "node scripts/set-user-role.js",
     "migrate:postgres": "node scripts/migrate-to-postgres.js",
     "migrate:files": "node scripts/migrate-files.js",
-    "create-staff": "node scripts/create-staff-account.js"
+    "create-staff": "node scripts/create-staff-account.js",
+    "lint": "eslint ."
   },
   "dependencies": {
     "cors": "^2.8.6",
@@ -28,6 +29,8 @@
   },
   "devDependencies": {
     "embedded-postgres": "^19.0.0-beta.20",
+    "eslint": "^9.39.5",
+    "globals": "^17.15.1",
     "ioredis-mock": "^8.13.1"
   }
 }

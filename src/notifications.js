@@ -59,6 +59,15 @@ function sanitizePreferences(input = {}) {
   return next;
 }
 
+function escapeHtml(value) {
+  return String(value || '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#039;');
+}
+
 async function sendExpoPush(tokens, { title, body, data }) {
   if (!tokens.length) return { sent: 0 };
   const messages = tokens.map((to) => ({
@@ -86,15 +95,6 @@ async function sendExpoPush(tokens, { title, body, data }) {
     return { sent: accepted, rejected, result: json };
   } catch (error) {
     return { sent: 0, error: error.message };
-  }
-
-  function escapeHtml(value) {
-    return String(value || '')
-      .replaceAll('&', '&amp;')
-      .replaceAll('<', '&lt;')
-      .replaceAll('>', '&gt;')
-      .replaceAll('"', '&quot;')
-      .replaceAll("'", '&#039;');
   }
 }
 
