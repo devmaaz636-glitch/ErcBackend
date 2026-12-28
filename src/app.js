@@ -70,6 +70,32 @@ function createApp({
     next();
   });
 
+  // Optional paging for every list: GET ...?limit=50&cursor=<nextCursor>. Without
+  // "limit" the answer is unchanged, so existing apps keep working.
+  app.use('/api', (req, res, next) => {
+    if (req.method !== 'GET' || req.query?.limit === undefined) return next();
+    const limit = Number.parseInt(String(req.query.limit), 10);
+    const offset = req.query.cursor === undefined ? 0 : Number(Buffer.from(String(req.query.cursor), 'base64url').toString('utf8'));
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200 || !Number.isInteger(offset) || offset < 0) {
+      return next(new ApiError(400, 'INVALID_PAGE', 'limit must be 1-200 and cursor must come from a previous answer.'));
+    }
+    const send = res.json.bind(res);
+    res.json = (body) => {
+      if (body && Array.isArray(body.items)) {
+        const page = body.items.slice(offset, offset + limit);
+        const more = offset + limit < body.items.length;
+        return send({
+          ...body,
+          items: page,
+          total: body.items.length,
+          nextCursor: more ? Buffer.from(String(offset + limit)).toString('base64url') : null,
+        });
+      }
+      return send(body);
+    };
+    next();
+  });
+
   const reset = createPasswordReset({
     redis,
     mailer,
