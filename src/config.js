@@ -56,4 +56,19 @@ const config = {
 
 config.isProduction = config.env === 'production';
 
+/** Settings that must be right before the server may run in production. */
+function productionProblems(cfg) {
+  if (!cfg.isProduction) return [];
+  const problems = [];
+  if (!cfg.corsOrigins.length || cfg.corsOrigins.includes('*')) {
+    problems.push('CORS_ORIGINS must list the exact web addresses allowed (not empty, not *).');
+  }
+  if (!cfg.databaseUrl) problems.push('DATABASE_URL is required in production (records must not live in Redis).');
+  if (!cfg.smtp.host) problems.push('SMTP_HOST is required in production.');
+  if (cfg.otpSecret.length < 32) problems.push('OTP_SECRET must be at least 32 characters in production.');
+  return problems;
+}
+
+
 module.exports = config;
+module.exports.productionProblems = productionProblems;

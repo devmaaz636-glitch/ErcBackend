@@ -13,6 +13,8 @@ function fail(message) {
 
 async function main() {
   if (!config.redisUrl) fail('REDIS_URL is not set. Copy .env.example to .env and fill it in.');
+  const problems = config.productionProblems(config);
+  if (problems.length) fail(`Not safe to run in production:\n - ${problems.join('\n - ')}`);
   if (!config.otpSecret) fail('OTP_SECRET is not set. Copy .env.example to .env and fill it in.');
 
   let users;
