@@ -19,6 +19,8 @@ function loadServiceAccount({ serviceAccountPath, serviceAccountJson }) {
   );
 }
 
+const TEST_DOCTOR_EMAIL = 'ercdoctor@gmail.com';
+
 function normalizeRole(value) {
   const role = String(value || '').trim().toLowerCase().replace(/[-\s]+/g, '_');
   if (role === 'super_admin' || role === 'superadmin') {
@@ -61,6 +63,7 @@ function createFirebaseUsers(firebaseConfig) {
       await auth.updateUser(uid, { password });
       // Sign the account out of every other device.
       await auth.revokeRefreshTokens(uid);
+      patientChecked.delete(uid); // the next request re-checks, so old sessions stop at once
     },
     async getUserEmail(uid) {
       const user = await auth.getUser(uid);
@@ -79,6 +82,12 @@ function createFirebaseUsers(firebaseConfig) {
         if (Date.now() - last > PATIENT_RECHECK_MS) {
           const account = await auth.getUser(decoded.uid);
           if (account.disabled) throw new Error('Account disabled.');
+          // A password reset or "sign out everywhere" revokes older sessions.
+          const validAfter = Date.parse(account.tokensValidAfterTime || '');
+          if (Number.isFinite(validAfter) && (decoded.iat || 0) * 1000 < validAfter) {
+            patientChecked.delete(decoded.uid);
+            throw new Error('Session revoked.');
+          }
           if (patientChecked.size > 5000) patientChecked.clear();
           patientChecked.set(decoded.uid, Date.now());
         }
@@ -90,10 +99,12 @@ function createFirebaseUsers(firebaseConfig) {
       let name = decoded.name || decoded.displayName || '';
 
       // Test doctor account: give it the doctor role even before claims are set.
-      if (!role && email === 'ercdoctor@gmail.com') {
+      // Never in production: anyone could register that address and gain doctor access.
+      if (!role && email === TEST_DOCTOR_EMAIL && process.env.NODE_ENV !== 'production') {
         role = 'doctor';
       }
-      if (role === 'doctor' && !branchId) {
+      // Only the development test doctor may omit a branch; real doctor accounts always carry one.
+      if (role === 'doctor' && !branchId && email === TEST_DOCTOR_EMAIL && process.env.NODE_ENV !== 'production') {
         branchId = 'br-dubai';
         region = region || 'UAE';
       }
@@ -194,6 +205,7 @@ function createFirebaseUsers(firebaseConfig) {
       if (disabled) await auth.revokeRefreshTokens(uid);
     },
     passwordSetupLink: (email) => auth.generatePasswordResetLink(email),
+    emailVerificationLink: (email) => auth.generateEmailVerificationLink(email),
     /**
      * Called after a first-time Google sign-in. Accounts that already have a
      * role (staff or patient) keep it untouched; a brand-new account becomes a
@@ -204,7 +216,7 @@ function createFirebaseUsers(firebaseConfig) {
       const existing = normalizeRole(record.customClaims?.role);
       if (existing) return { role: existing, created: false };
       const email = String(record.email || '').trim().toLowerCase();
-      if (email === 'ercdoctor@gmail.com') {
+      if (email === TEST_DOCTOR_EMAIL) {
         const error = new Error('This email is registered for staff access.');
         error.code = 'EMAIL_STAFF';
         throw error;
@@ -221,17 +233,17 @@ function createFirebaseUsers(firebaseConfig) {
       const nextPassword = String(password || '');
       const name = String(fullName || '').trim();
 
-      if (!normalizedEmail || !normalizedEmail.includes('@')) {
+      if (!normalizedEmail || normalizedEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
         const error = new Error('Enter a valid email address.');
         error.code = 'INVALID_EMAIL';
         throw error;
       }
-      if (name.length < 2) {
-        const error = new Error('Enter your full name.');
+      if (name.length < 2 || name.length > 120) {
+        const error = new Error(name.length < 2 ? 'Enter your full name.' : 'Name is too long.');
         error.code = 'INVALID_NAME';
         throw error;
       }
-      if (nextPassword.length < 8 || !/[A-Za-z]/.test(nextPassword) || !/\d/.test(nextPassword)) {
+      if (nextPassword.length < 8 || nextPassword.length > 128 || !/[A-Za-z]/.test(nextPassword) || !/\d/.test(nextPassword)) {
         const error = new Error('Use at least 8 characters with a letter and a number.');
         error.code = 'WEAK_PASSWORD';
         throw error;

@@ -1,7 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const { createPasswordReset, ResetError } = require('./passwordReset');
-const { createNotifications } = require('./notifications');
+const { createNotifications, ALERT_KEYS } = require('./notifications');
 const { createStaffRequests } = require('./staffRequests');
 const { createAdminService } = require('./adminService');
 const { createPatientPortalStore } = require('./patientPortalStore');
@@ -166,8 +166,34 @@ function createApp({
     res.json({ ok: true, message: 'Your password has been updated.' });
   });
 
+  /** Fixed-window limit per client address, so public endpoints cannot be hammered. */
+  function limitByIp(name, max, windowSeconds = 3600) {
+    return async (req, _res, next) => {
+      let count;
+      let ttl;
+      try {
+        const key = `rl:${name}:${clientIp(req)}`;
+        [[, count], [, ttl]] = await redis.multi().incr(key).ttl(key).exec();
+        if (ttl < 0) await redis.expire(key, windowSeconds);
+      } catch (error) {
+        // A broken limiter must not lock everyone out of signing in.
+        console.error(`[rate-limit] ${name}: ${error.message}`);
+        return next();
+      }
+      if (count > max) {
+        const retryAfterSeconds = ttl > 0 ? ttl : windowSeconds;
+        return next(
+          Object.assign(new ApiError(429, 'RATE_LIMITED', 'Too many attempts. Please try again later.'), {
+            extra: { retryAfterSeconds },
+          })
+        );
+      }
+      next();
+    };
+  }
+
   /** Patient-only public signup. Never creates admin / manager / doctor accounts. */
-  app.post('/api/auth/patient/signup', async (req, res) => {
+  app.post('/api/auth/patient/signup', limitByIp('signup', 20), async (req, res) => {
     if (typeof users.createPatientAccount !== 'function') {
       throw new ApiError(503, 'SIGNUP_UNAVAILABLE', 'Patient signup is not available.');
     }
@@ -181,8 +207,24 @@ function createApp({
     if (password !== confirmPassword) {
       throw new ApiError(400, 'PASSWORD_MISMATCH', 'Passwords do not match.');
     }
+    if (email.length > 254 || fullName.length > 120 || password.length > 128) {
+      throw new ApiError(400, 'INVALID_SIGNUP', 'One of the fields is too long.');
+    }
     try {
       const result = await users.createPatientAccount({ email, password, fullName });
+      // Ask the person to confirm the address. Never blocks or fails the signup.
+      if (typeof users.emailVerificationLink === 'function') {
+        users
+          .emailVerificationLink(result.email)
+          .then((link) =>
+            mailer.sendMail({
+              to: result.email,
+              subject: 'Confirm your Enfield Royal Clinics email',
+              text: `Hello ${result.name},\n\nConfirm your email address here:\n${link}\n\nIf you did not create this account, you can ignore this email.\n\nEnfield Royal Clinics`,
+            })
+          )
+          .catch((error) => console.error(`[mail] verification link not sent: ${error.message}`));
+      }
       res.status(201).json({ ok: true, ...result });
     } catch (error) {
       if (error?.code === 'INVALID_EMAIL' || error?.code === 'INVALID_NAME' || error?.code === 'WEAK_PASSWORD') {
@@ -199,7 +241,7 @@ function createApp({
   });
 
   /** First-time Google sign-in: make the new account a patient (existing roles are kept). */
-  app.post('/api/auth/google/complete', requireUser, async (req, res) => {
+  app.post('/api/auth/google/complete', limitByIp('google-complete', 60), requireUser, async (req, res) => {
     if (typeof users.ensurePatientRole !== 'function') {
       throw new ApiError(503, 'GOOGLE_UNAVAILABLE', 'Google sign-in is not available.');
     }
@@ -656,6 +698,10 @@ function createApp({
     const body = String(req.body?.body || '').trim();
     if (!type || !title || !body) {
       throw new ApiError(400, 'INVALID_EVENT', 'type, title, and body are required.');
+    }
+    // Self-notifications only: known alert types and sensible sizes.
+    if (!ALERT_KEYS.includes(type) || title.length > 120 || body.length > 500) {
+      throw new ApiError(400, 'INVALID_EVENT', 'Unknown event type, or the title/body is too long.');
     }
     const result = await notifications.publishEvent({
       uid: req.user.uid,
@@ -1297,22 +1343,27 @@ Enfield Royal Clinics`,
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
 
+    // Registered first: a client that leaves while the feed loads must not leak a subscription.
+    let closed = false;
+    let heartbeat = null;
+    let unsubscribe = null;
+    req.on('close', () => {
+      closed = true;
+      if (heartbeat) clearInterval(heartbeat);
+      if (unsubscribe) unsubscribe();
+    });
+
     send({ type: 'connected', at: new Date().toISOString() });
     const existing = await notifications.listFeed(req.user.uid, 10);
+    if (closed) return;
     send({ type: 'snapshot', items: existing });
 
-    const unsubscribe = notifications.subscribe(req.user.uid, (item) => {
+    unsubscribe = notifications.subscribe(req.user.uid, (item) => {
       send({ type: 'notification', item });
     });
-
-    const heartbeat = setInterval(() => {
+    heartbeat = setInterval(() => {
       res.write(`: ping\n\n`);
     }, 25000);
-
-    req.on('close', () => {
-      clearInterval(heartbeat);
-      unsubscribe();
-    });
   });
 
   app.use((_req, res) => {

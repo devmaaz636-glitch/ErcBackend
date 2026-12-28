@@ -1,8 +1,9 @@
 /**
  * Developer / super-admin area: who holds head-office (admin) accounts, a
  * record of every change made through the admin APIs, and a health summary.
- * Super admins are created only from the command line (npm run create-staff),
- * never through the API, so this area cannot be used to mint more of them.
+ * Super admins are created from the command line (npm run create-staff) or by an
+ * existing super admin in the super console (/api/super/people). This admin list
+ * can only create ordinary head-office admins.
  */
 const AUDIT_KEY = 'audit:log';
 const AUDIT_MAX = 2000;
