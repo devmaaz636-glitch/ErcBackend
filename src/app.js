@@ -167,12 +167,12 @@ function createApp({
   });
 
   /** Fixed-window limit per client address, so public endpoints cannot be hammered. */
-  function limitByIp(name, max, windowSeconds = 3600) {
+  function limitBy(who, name, max, windowSeconds = 3600) {
     return async (req, _res, next) => {
       let count;
       let ttl;
       try {
-        const key = `rl:${name}:${clientIp(req)}`;
+        const key = `rl:${name}:${who === 'user' && req.user?.uid ? req.user.uid : clientIp(req)}`;
         [[, count], [, ttl]] = await redis.multi().incr(key).ttl(key).exec();
         if (ttl < 0) await redis.expire(key, windowSeconds);
       } catch (error) {
@@ -191,6 +191,10 @@ function createApp({
       next();
     };
   }
+
+  const limitByIp = (name, max, windowSeconds) => limitBy('ip', name, max, windowSeconds);
+  /** Per signed-in person: put it after requireUser. */
+  const limitByUser = (name, max, windowSeconds) => limitBy('user', name, max, windowSeconds);
 
   /** Patient-only public signup. Never creates admin / manager / doctor accounts. */
   app.post('/api/auth/patient/signup', limitByIp('signup', 20), async (req, res) => {
@@ -254,7 +258,7 @@ function createApp({
     }
   });
 
-  app.get('/api/me', requireUser, async (req, res) => {
+  app.get('/api/me', requireUser, limitByUser('me', 600), async (req, res) => {
     const profile =
       req.user.role === 'patient' ? await getPatientProfile(req.user.uid) : null;
     const doctor =
@@ -329,7 +333,7 @@ function createApp({
     return null;
   }
 
-  app.post('/api/images', requireUser, requireRole('clinic_manager', 'admin'), async (req, res) => {
+  app.post('/api/images', requireUser, limitByUser('image-upload', 40), requireRole('clinic_manager', 'admin'), async (req, res) => {
     const data = String(req.body?.data || '').replace(/^data:[^,]*,/, '');
     const buffer = Buffer.from(data, 'base64');
     if (!imageType(buffer)) throw new ApiError(400, 'INVALID_IMAGE', 'Upload a JPG, PNG or WebP picture.');
@@ -501,7 +505,7 @@ function createApp({
     res.json({ ok: true, medical: record });
   });
 
-  app.get('/api/patient/catalog', requireUser, requireRole('patient'), (_req, res) => {
+  app.get('/api/patient/catalog', requireUser, limitByUser('search', 600), requireRole('patient'), (_req, res) => {
     const branchId = String(_req.query?.branchId || '').trim();
     res.json({ ok: true, ...patientPortal.catalog({ branchId }) });
   });
@@ -541,7 +545,7 @@ function createApp({
     res.json({ ok: true, profile });
   });
 
-  app.get('/api/patient/availability', requireUser, requireRole('patient'), (req, res) => {
+  app.get('/api/patient/availability', requireUser, limitByUser('search', 600), requireRole('patient'), (req, res) => {
     const doctorId = String(req.query?.doctorId || '').trim();
     const date = String(req.query?.date || '').trim();
     res.json({ ok: true, ...patientPortal.availability(doctorId, date) });
@@ -551,7 +555,7 @@ function createApp({
     res.json({ ok: true, items: patientPortal.listAppointments(req.user.uid) });
   });
 
-  app.post('/api/patient/appointments', requireUser, requireRole('patient'), async (req, res) => {
+  app.post('/api/patient/appointments', requireUser, limitByUser('booking', 30), requireRole('patient'), async (req, res) => {
     try {
       const item = patientPortal.createAppointment(req.user.uid, req.user, req.body || {});
       await patientPortal.flush();
@@ -581,7 +585,7 @@ function createApp({
     }
   });
 
-  app.patch('/api/patient/appointments/:id', requireUser, requireRole('patient'), async (req, res) => {
+  app.patch('/api/patient/appointments/:id', requireUser, limitByUser('booking-change', 60), requireRole('patient'), async (req, res) => {
     try {
       const item = patientPortal.updateAppointment(req.user.uid, req.params.id, req.body || {});
       if (!item) throw new ApiError(404, 'NOT_FOUND', 'Appointment not found.');
@@ -629,7 +633,7 @@ function createApp({
   });
 
   // Attach a document (PDF / image, base64, max 5 MB) to one of the patient's appointments.
-  app.post('/api/patient/documents', requireUser, requireRole('patient'), async (req, res) => {
+  app.post('/api/patient/documents', requireUser, limitByUser('document-upload', 30), requireRole('patient'), async (req, res) => {
     const appointmentId = String(req.body?.appointmentId || '').trim();
     const name = String(req.body?.name || '').trim();
     const mimeType = String(req.body?.mimeType || '').trim().toLowerCase();
@@ -683,7 +687,7 @@ function createApp({
     res.json({ ok: true, ...result });
   });
 
-  app.post('/api/notifications/devices', requireUser, async (req, res) => {
+  app.post('/api/notifications/devices', requireUser, limitByUser('device', 30), async (req, res) => {
     const token = String(req.body?.token || '').trim();
     if (!token) throw new ApiError(400, 'INVALID_TOKEN', 'Push token is required.');
     const result = await notifications.registerDevice(req.user.uid, {
@@ -701,7 +705,7 @@ function createApp({
   });
 
   // Publish a domain event; delivered on enabled channels (inApp / email / push).
-  app.post('/api/notifications/events', requireUser, async (req, res) => {
+  app.post('/api/notifications/events', requireUser, limitByUser('notify-event', 60), async (req, res) => {
     const type = String(req.body?.type || '');
     const title = String(req.body?.title || '').trim();
     const body = String(req.body?.body || '').trim();

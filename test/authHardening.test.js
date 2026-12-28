@@ -105,6 +105,21 @@ describe('authentication hardening', () => {
     assert.equal((await send({ type: 'profileChanges', title: 'x', body: 'y'.repeat(501) })).status, 400);
   });
 
+  it('limits how often one signed-in person can call a busy route', async () => {
+    let blockedAt = 0;
+    for (let i = 1; i <= 80 && !blockedAt; i += 1) {
+      const res = await call('POST', '/api/notifications/events', {
+        token: 'patient',
+        body: { type: 'profileChanges', title: 'Hi', body: 'There' },
+      });
+      if (res.status === 429) {
+        blockedAt = i;
+        assert.equal(res.json.error, 'RATE_LIMITED');
+      }
+    }
+    assert.ok(blockedAt > 0 && blockedAt <= 80, 'expected a 429 within 80 calls');
+  });
+
   it('still requires a signed-in user for notification events', async () => {
     assert.equal((await call('POST', '/api/notifications/events', { body: { type: 'profileChanges', title: 'x', body: 'y' } })).status, 401);
   });
