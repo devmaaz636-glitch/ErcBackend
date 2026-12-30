@@ -116,11 +116,14 @@ describe('patient portal persistence, follow-ups and documents', () => {
     assert.ok(catalog.json.treatments.some((item) => item.id === bannerTarget.treatmentId));
   });
 
-  it('never offers time slots that have already started today', async () => {
-    const now = new Date();
-    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  it('never offers time slots that have already started today (on the branch clock)', async () => {
+    // The seeded doctors work in Dubai, so "today" and "started" follow Dubai's clock.
+    const { slotStart, todayKey } = require('../src/patientPortalStore');
+    const zone = 'Asia/Dubai';
+    const today = todayKey(zone);
+    const weekday = new Date(today + 'T00:00:00').getDay();
     const working = (await request(server, { path: '/api/patient/catalog', token: 'patient-a' })).json.doctors.find(
-      (item) => item.workingDays.includes(now.getDay())
+      (item) => item.workingDays.includes(weekday)
     );
     if (!working) return;
     const slots = await request(server, {
@@ -128,10 +131,7 @@ describe('patient portal persistence, follow-ups and documents', () => {
       token: 'patient-a',
     });
     for (const slot of slots.json.slots) {
-      const [, hh, mm, ap] = slot.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
-      const hours = (Number(hh) % 12) + (ap.toUpperCase() === 'PM' ? 12 : 0);
-      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hours, Number(mm));
-      assert.ok(start.getTime() > Date.now() - 1000, `${slot} already started`);
+      assert.ok(slotStart(today, slot, zone).getTime() > Date.now() - 1000, slot + ' already started');
     }
   });
 
