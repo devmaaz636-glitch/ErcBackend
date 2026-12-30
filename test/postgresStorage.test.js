@@ -238,4 +238,24 @@ describe('PostgreSQL storage', () => {
     await storage.kv.set('super:issues:v1', [{ id: 'i1', title: 'Broken link' }, { id: 'i2', title: 'Slow' }]);
     assert.deepEqual((await storage.kv.get('super:issues:v1')).map((x) => x.id), ['i1', 'i2']);
   });
+
+  it('gives exactly one of 6 simultaneous bookings the same slot', async () => {
+    const tokens = ['patient', 'other', 'manager'];
+    for (let n = 0; n < 3; n += 1) {
+      ACCOUNTS['racer' + n] = { uid: 'pg-racer-' + n, email: 'racer' + n + '@test.com', name: 'Racer ' + n, role: 'patient' };
+      tokens.push('racer' + n);
+    }
+    const date = workday(20);
+    const results = await Promise.all(
+      ['patient', 'other', 'racer0', 'racer1', 'racer2', 'racer0'].map((who) => book(who, date, '03:00 PM', 'laser-hair-removal', 'dr-sarah-malik'))
+    );
+    const won = results.filter((r) => r.status === 201);
+    const lost = results.filter((r) => r.status !== 201);
+    assert.equal(won.length, 1, JSON.stringify(results.map((r) => r.status)));
+    assert.ok(lost.every((r) => r.json.error === 'SLOT_UNAVAILABLE'), JSON.stringify(lost.map((r) => [r.status, r.json.error])));
+    // and the database holds exactly one active booking for that slot
+    const rows = Object.values((await storage.load()).appointments).flat()
+      .filter((a) => a.doctorId === 'dr-sarah-malik' && a.date === date && a.time === '03:00 PM' && a.status !== 'canceled');
+    assert.equal(rows.length, 1);
+  });
 });
