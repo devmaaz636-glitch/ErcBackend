@@ -45,18 +45,12 @@ function registerDoctorLogins(app, { adminOnly, store, users, sendSetupLink, Api
   const reply = async (res, id, extra = {}, status = 200) =>
     res.status(status).json({ ok: true, item: view(doctorOr404(id), await listAccounts()), ...extra });
 
-  app.get('/api/admin/doctors', ...adminOnly, async (_req, res) => {
-    const accounts = await listAccounts();
-    const items = store
-      .allDoctors()
-      .map((doctor) => view(doctor, accounts))
-      .sort((a, b) => a.branchName.localeCompare(b.branchName) || a.name.localeCompare(b.name));
-    res.json({ ok: true, items });
-  });
-
-  app.post('/api/admin/doctors/:id/login', ...adminOnly, async (req, res) => {
-    const doctor = doctorOr404(req.params.id);
-    const email = mail(req.body?.email);
+  /**
+   * The one way a doctor gets a sign-in: the account is built from the doctor's
+   * own branch record (never from the request), then a set-password link is emailed.
+   */
+  async function createLogin(doctor, rawEmail) {
+    const email = mail(rawEmail);
     if (!EMAIL.test(email)) throw new ApiError(400, 'INVALID_INPUT', 'Enter a valid email.');
     if (accountFor(doctor, await listAccounts())) {
       throw new ApiError(400, 'HAS_LOGIN', 'This doctor already has a login.');
@@ -69,20 +63,34 @@ function registerDoctorLogins(app, { adminOnly, store, users, sendSetupLink, Api
       throw new ApiError(400, 'INVALID_INPUT', "This doctor's branch is not active.");
     }
     try {
-      await users.createDoctor({
-        email,
-        name: doctor.name,
-        doctorId: doctor.id,
-        branchId: branch.id,
-        region: branch.region,
-      });
+      await users.createDoctor({ email, name: doctor.name, doctorId: doctor.id, branchId: branch.id, region: branch.region });
     } catch (error) {
       if (error?.code === 'EMAIL_EXISTS') throw new ApiError(400, error.code, error.message);
       throw error;
     }
     store.setDoctorLogin(doctor.id, { email, disabled: false });
     await store.flush();
-    const emailed = await sendSetupLink(email, doctor.name, 'doctor');
+    return { email, emailed: await sendSetupLink(email, doctor.name, 'doctor') };
+  }
+
+  async function resendLink(doctor) {
+    const account = accountFor(doctor, await listAccounts());
+    if (!account) throw new ApiError(404, 'NOT_FOUND', 'This doctor has no login yet.');
+    return sendSetupLink(account.email, doctor.name, 'doctor');
+  }
+
+  app.get('/api/admin/doctors', ...adminOnly, async (_req, res) => {
+    const accounts = await listAccounts();
+    const items = store
+      .allDoctors()
+      .map((doctor) => view(doctor, accounts))
+      .sort((a, b) => a.branchName.localeCompare(b.branchName) || a.name.localeCompare(b.name));
+    res.json({ ok: true, items });
+  });
+
+  app.post('/api/admin/doctors/:id/login', ...adminOnly, async (req, res) => {
+    const doctor = doctorOr404(req.params.id);
+    const { emailed } = await createLogin(doctor, req.body?.email);
     await reply(res, doctor.id, { emailed }, 201);
   });
 
@@ -99,9 +107,11 @@ function registerDoctorLogins(app, { adminOnly, store, users, sendSetupLink, Api
   });
 
   app.post('/api/admin/doctors/:id/login/password-link', ...adminOnly, async (req, res) => {
-    const { doctor, account } = await withAccount(req.params.id);
-    res.json({ ok: true, emailed: await sendSetupLink(account.email, doctor.name, 'doctor') });
+    const { doctor } = await withAccount(req.params.id);
+    res.json({ ok: true, emailed: await resendLink(doctor) });
   });
+
+  return { createLogin, resendLink };
 }
 
 module.exports = { registerDoctorLogins };

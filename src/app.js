@@ -999,7 +999,7 @@ Enfield Royal Clinics`,
     ApiError,
     mailConfigured: Boolean(config.smtp?.host),
   });
-  registerDoctorLogins(app, { adminOnly, store: patientPortal, users, sendSetupLink, ApiError });
+  const doctorLogins = registerDoctorLogins(app, { adminOnly, store: patientPortal, users, sendSetupLink, ApiError });
   registerSuperConsole(app, {
     superOnly: [requireUser, requireRole('super_admin')],
     store: patientPortal,
@@ -1411,7 +1411,22 @@ Enfield Royal Clinics`,
   app.post('/api/manager/doctors', ...managerOnly, async (req, res) => {
     const doctor = guard(() => patientPortal.saveDoctor(req.user.branchId, doctorInput(req.body)));
     await patientPortal.flush();
-    // A manager only creates the profile. Head office creates the sign-in (and the
+    // With an email and invite:true the manager also gives this doctor a sign-in:
+    // the account is tied to the manager's own branch and a password link is emailed.
+    if (req.body?.invite === true) {
+      const claimed = await limitedBy(`doctor-invite:${req.user.uid}`, 20, 3600);
+      try {
+        if (!claimed) throw new ApiError(429, 'RATE_LIMITED', 'Too many invitations. Please try again later.');
+        const { emailed } = await doctorLogins.createLogin(doctor, req.body?.contact?.email);
+        await audit.record(req.user, 'manager.invite-doctor', { target: doctor.id, branchId: req.user.branchId });
+        return res.status(201).json({ ok: true, needsLogin: false, emailed, item: manager.doctorView(req.user.branchId, doctor) });
+      } catch (error) {
+        // No half-finished doctor: remove the profile that was just made.
+        try { patientPortal.deactivateDoctor(req.user.branchId, doctor.id); await patientPortal.flush(); } catch { /* new profile has no bookings */ }
+        throw error;
+      }
+    }
+    // Without an invite, only the profile exists. Head office creates the sign-in (and the
     // email with the password link), so tell the head-office admins one is needed.
     const needsLogin = !patientPortal.doctorHasLogin(doctor.id);
     if (needsLogin && typeof users.listStaff === 'function') {
@@ -1432,6 +1447,26 @@ Enfield Royal Clinics`,
         .catch((error) => console.error(`[notify] admins not told about new doctor: ${error.message}`));
     }
     res.status(201).json({ ok: true, needsLogin, item: manager.doctorView(req.user.branchId, doctor) });
+  });
+
+  const ownDoctor = (req) => {
+    const doctor = patientPortal.doctorRecord(req.params.id);
+    if (!doctor || doctor.branchId !== patientPortal.branchKey(req.user.branchId)) {
+      throw new ApiError(404, 'NOT_FOUND', 'Doctor not found.');
+    }
+    return doctor;
+  };
+
+  app.post('/api/manager/doctors/:id/login', ...managerOnly, limitByUser('doctor-invite', 20), async (req, res) => {
+    const doctor = ownDoctor(req);
+    const { emailed } = await doctorLogins.createLogin(doctor, req.body?.email);
+    await audit.record(req.user, 'manager.invite-doctor', { target: doctor.id, branchId: req.user.branchId });
+    res.status(201).json({ ok: true, emailed, item: manager.doctorView(req.user.branchId, doctor) });
+  });
+
+  app.post('/api/manager/doctors/:id/login/password-link', ...managerOnly, limitByUser('doctor-invite', 20), async (req, res) => {
+    const doctor = ownDoctor(req);
+    res.json({ ok: true, emailed: await doctorLogins.resendLink(doctor) });
   });
 
   app.patch('/api/manager/doctors/:id', ...managerOnly, async (req, res) => {
