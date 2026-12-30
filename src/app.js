@@ -1411,7 +1411,27 @@ Enfield Royal Clinics`,
   app.post('/api/manager/doctors', ...managerOnly, async (req, res) => {
     const doctor = guard(() => patientPortal.saveDoctor(req.user.branchId, doctorInput(req.body)));
     await patientPortal.flush();
-    res.status(201).json({ ok: true, item: manager.doctorView(req.user.branchId, doctor) });
+    // A manager only creates the profile. Head office creates the sign-in (and the
+    // email with the password link), so tell the head-office admins one is needed.
+    const needsLogin = !patientPortal.doctorHasLogin(doctor.id);
+    if (needsLogin && typeof users.listStaff === 'function') {
+      const branchName = patientPortal.branch(req.user.branchId)?.name || 'a branch';
+      users
+        .listStaff('admin')
+        .then((admins) =>
+          Promise.all(
+            admins
+              .filter((admin) => !admin.disabled)
+              .map((admin) =>
+                notifyUser(admin.uid, 'New doctor needs a login', `${doctor.name} was added at ${branchName}. Open Doctors and send the sign-in invitation.`, {
+                  doctorId: doctor.id,
+                })
+              )
+          )
+        )
+        .catch((error) => console.error(`[notify] admins not told about new doctor: ${error.message}`));
+    }
+    res.status(201).json({ ok: true, needsLogin, item: manager.doctorView(req.user.branchId, doctor) });
   });
 
   app.patch('/api/manager/doctors/:id', ...managerOnly, async (req, res) => {
